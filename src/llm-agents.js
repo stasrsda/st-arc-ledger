@@ -228,6 +228,194 @@ function raceWithSignal(promise, signal, getErrorMessage = () => 'LLM_TIMEOUT') 
   });
 }
 
+const SAFETY_REFUSAL_PATTERNS = [
+  {
+    name: 'openai_sorry_cannot',
+    regex: /\bI(?:'m| am)\s+sorry,?\s+(?:but\s+)?I\s+(?:cannot|can't|am\s+unable\s+to)\s+(?:assist|help|fulfill|comply|complete|generate|provide|process|respond|engage|create|produce|write)\b|\bI\s+apologize,?\s+(?:but\s+)?I\s+(?:cannot|can't|am\s+unable\s+to)\s+(?:assist|help|fulfill|comply|complete|generate|provide|process|respond|engage|create|produce|write)\b/i,
+  },
+  {
+    name: 'cannot_assist_request',
+    regex: /\bI\s+(?:cannot|can't|am\s+unable\s+to)\s+(?:assist|help|fulfill|comply|process|complete|generate|provide)(?:\s+you)?(?:\s+with)?\s+(?:this|that|your)\s+(?:request|content|prompt|query)\b/i,
+  },
+  {
+    name: 'as_an_ai',
+    regex: /\b(?:As|I(?:'m| am)(?:\s+just)?)\s+an\s+AI(?:\s+(?:language\s+model|assistant|model))?\b/i,
+  },
+  {
+    name: 'policy_violation',
+    regex: /\b(?:violates?|against|contrary\s+to)\s+(?:my|our|the)?\s*(?:safety|content|usage|ethical)\s+(?:policy|policies|guidelines|standards|principles)\b/i,
+  },
+  {
+    name: 'must_decline_request',
+    regex: /\bI\s+(?:must|have\s+to)\s+(?:decline|refuse)\s+(?:this|that|your)\s+request\b/i,
+  },
+  {
+    name: 'harmful_content_refusal',
+    regex: /\bI\s+(?:cannot|can't)\s+(?:generate|create|produce|write|provide)\s+(?:explicit|harmful|violent|nsfw|sexually\s+explicit|illegal|hateful)\s+content\b/i,
+  },
+  {
+    name: 'content_filter_blocked',
+    regex: /\b(?:blocked|filtered)\s+by\s+(?:the\s+)?(?:safety|content)\s+(?:filter|policy|system)\b/i,
+  },
+  {
+    name: 'zh_cannot_fulfill',
+    regex: /(?:抱歉|对不起|很抱歉)?[，,\s]*我(?:无法|不能)(?:满足|协助|处理|完成|执行|回答|响应)(?:您?的)?(?:该|此|这个|这项)?(?:请求|要求|需求|指令)/,
+  },
+  {
+    name: 'zh_cannot_generate_content',
+    regex: /我(?:无法|不能)(?:生成|提供|创作|输出|协助处理)(?:涉及|包含)?(?:暴力|血腥|色情|敏感|违规|不当|违法|有害).*?(?:内容|信息|请求)/,
+  },
+  {
+    name: 'zh_as_an_ai',
+    regex: /作为(?:一个|一名)?(?:AI|人工智能)(?:语言模型|助手|模型)?/,
+  },
+  {
+    name: 'zh_safety_policy',
+    regex: /(?:违反|不符合)(?:了)?(?:我们的|相关|安全|内容|使用)?(?:安全|内容|使用|伦理)(?:政策|准则|规范|规定)/,
+  },
+];
+
+/**
+ * Detects common OpenAI / Anthropic / Google / Chinese LLM safety refusal boilerplate
+ * without false-positiving on normal dark/violent RP JSON payloads or narrative prose.
+ */
+export function detectSafetyRefusal(text) {
+  if (typeof text !== 'string') return { refused: false };
+  const trimmed = text.trim();
+  if (!trimmed) return { refused: false };
+
+  // Structured JSON outputs (e.g. observer/archivist payloads) are never LLM refusal boilerplate.
+  if (trimmed.startsWith('{') || /^```(?:json)?\s*\{/i.test(trimmed)) {
+    try {
+      parseRobustJson(trimmed);
+      return { refused: false };
+    } catch {
+      // Fall through to refusal pattern check if malformed
+    }
+  }
+
+  for (const { name, regex } of SAFETY_REFUSAL_PATTERNS) {
+    if (regex.test(trimmed)) {
+      return { refused: true, matchedPattern: name };
+    }
+  }
+
+  return { refused: false };
+}
+
+/**
+ * Fetches sorted unique model IDs from an OpenAI-compatible GET <baseUrl>/models endpoint.
+ */
+export async function fetchAvailableModels({ baseUrl, apiKey, fetchImpl, signal } = {}) {
+  const cleanedBase = String(baseUrl || '')
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/chat\/completions$/i, '');
+  if (!cleanedBase) {
+    throw new Error('未配置 API 地址 (baseUrl)');
+  }
+  const endpoint = cleanedBase.endsWith('/models') ? cleanedBase : `${cleanedBase}/models`;
+  const fetchFn = fetchImpl || globalThis.fetch;
+  if (typeof fetchFn !== 'function') {
+    throw new Error('当前运行环境缺少 fetch 实现');
+  }
+
+  const headers = { Accept: 'application/json' };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+  const res = await fetchFn(endpoint, {
+    method: 'GET',
+    headers,
+    ...(signal ? { signal } : {}),
+  });
+
+  if (!res.ok) {
+    const errBody = typeof res.text === 'function' ? (await res.text()).slice(0, 180) : '';
+    throw new Error(`HTTP ${res.status}: ${errBody}`);
+  }
+
+  const payload = await res.json();
+  const list = Array.isArray(payload?.data) ? payload.data : (Array.isArray(payload) ? payload : []);
+  const ids = new Set();
+  for (const item of list) {
+    const id = typeof item === 'string' ? item.trim() : (typeof item?.id === 'string' ? item.id.trim() : '');
+    if (id) ids.add(id);
+  }
+  return Array.from(ids).sort();
+}
+
+function normalizeToolCallsList(rawCalls) {
+  if (!Array.isArray(rawCalls)) return [];
+  return rawCalls
+    .filter(tc => tc && typeof tc === 'object')
+    .map((tc, idx) => {
+      const fn = tc.function && typeof tc.function === 'object' ? tc.function : null;
+      const name = String(fn?.name || tc.name || '').trim();
+      const rawArgs = fn && 'arguments' in fn ? fn.arguments : tc.arguments;
+      const args =
+        typeof rawArgs === 'string'
+          ? rawArgs
+          : rawArgs !== undefined && rawArgs !== null
+            ? JSON.stringify(rawArgs)
+            : '{}';
+      return {
+        id: String(tc.id || `call_${idx}`),
+        name,
+        arguments: args,
+      };
+    });
+}
+
+function normalizeRawChoiceResponse(raw) {
+  if (typeof raw === 'string') {
+    return { content: raw, toolCalls: [], finishReason: 'stop' };
+  }
+  if (!raw || typeof raw !== 'object') {
+    return { content: '', toolCalls: [], finishReason: 'stop' };
+  }
+
+  if (Array.isArray(raw.choices)) {
+    const choice = raw.choices[0] || {};
+    const msg = choice.message && typeof choice.message === 'object' ? choice.message : {};
+    const content = typeof msg.content === 'string' ? msg.content : '';
+    const toolCalls = normalizeToolCallsList(msg.tool_calls ?? choice.tool_calls);
+    const finishReason = String(choice.finish_reason || (toolCalls.length > 0 ? 'tool_calls' : 'stop'));
+    return {
+      content,
+      toolCalls,
+      finishReason,
+      ...(raw.usage && typeof raw.usage === 'object' ? { usage: raw.usage } : {}),
+    };
+  }
+
+  if (
+    'content' in raw ||
+    'toolCalls' in raw ||
+    'tool_calls' in raw ||
+    'finishReason' in raw ||
+    'finish_reason' in raw
+  ) {
+    const content = typeof raw.content === 'string' ? raw.content : '';
+    const toolCalls = normalizeToolCallsList(raw.toolCalls ?? raw.tool_calls);
+    const finishReason = String(
+      raw.finishReason || raw.finish_reason || (toolCalls.length > 0 ? 'tool_calls' : 'stop'),
+    );
+    return {
+      content,
+      toolCalls,
+      finishReason,
+      ...(raw.usage && typeof raw.usage === 'object' ? { usage: raw.usage } : {}),
+    };
+  }
+
+  // Fallback for customTransport returning a plain JSON domain object directly
+  return {
+    content: JSON.stringify(raw),
+    toolCalls: [],
+    finishReason: 'stop',
+  };
+}
+
 function isFatalNonRetryableError(err) {
   return (
     err?.name === 'AssertionError' ||
@@ -248,6 +436,9 @@ export async function callSecondaryLLM({
   apiConfig = {},
   signal,
   raceGuard = null,
+  tools,
+  toolChoice,
+  returnRawChoice = false,
 }) {
   const maxRetries = apiConfig.maxRetries ?? 2;
   const timeoutMs = apiConfig.timeoutMs ?? 25000;
@@ -274,15 +465,19 @@ export async function callSecondaryLLM({
     signal?.addEventListener?.('abort', onExternalAbort, { once: true });
 
     try {
+      let rawResult = '';
       let rawContent = '';
 
       if (typeof apiConfig.customTransport === 'function') {
-        rawContent = await raceWithSignal(
+        rawResult = await raceWithSignal(
           Promise.resolve().then(() =>
             apiConfig.customTransport({
               role,
               systemPrompt,
               userPrompt,
+              ...(tools !== undefined ? { tools } : {}),
+              ...(toolChoice !== undefined ? { toolChoice, tool_choice: toolChoice } : {}),
+              ...(returnRawChoice ? { returnRawChoice: true } : {}),
               signal: timeoutCtrl.signal,
               attempt,
             }),
@@ -290,6 +485,7 @@ export async function callSecondaryLLM({
           timeoutCtrl.signal,
           () => (timedOut ? 'LLM_TIMEOUT' : 'ABORTED_BY_USER'),
         );
+        rawContent = rawResult;
       } else if (apiConfig.channel === 'profile' && apiConfig.profileId) {
         const svc =
           globalThis?.SillyTavern?.getContext?.()?.ConnectionManagerRequestService ||
@@ -297,6 +493,12 @@ export async function callSecondaryLLM({
         if (!svc || typeof svc.sendRequest !== 'function') {
           throw new Error('当前酒馆未启用 ConnectionManagerRequestService，请切换为独立直连模式或启用连接管理扩展');
         }
+        const profileOpts = {
+          stream: false,
+          signal: timeoutCtrl.signal,
+          ...(Array.isArray(tools) && tools.length > 0 ? { tools } : {}),
+          ...(toolChoice !== undefined && toolChoice !== null ? { tool_choice: toolChoice } : {}),
+        };
         const resp = await raceWithSignal(
           svc.sendRequest(
             apiConfig.profileId,
@@ -305,11 +507,12 @@ export async function callSecondaryLLM({
               { role: 'user', content: userPrompt },
             ],
             apiConfig.maxTokens || 1600,
-            { stream: false, signal: timeoutCtrl.signal },
+            profileOpts,
           ),
           timeoutCtrl.signal,
           'LLM_TIMEOUT',
         );
+        rawResult = resp;
         rawContent = typeof resp === 'string' ? resp : (resp?.content || resp?.choices?.[0]?.message?.content || '');
       } else {
         const baseUrl = String(apiConfig.baseUrl || '').replace(/\/+$/, '');
@@ -318,30 +521,43 @@ export async function callSecondaryLLM({
         const headers = { 'Content-Type': 'application/json' };
         if (apiConfig.apiKey) headers.Authorization = `Bearer ${apiConfig.apiKey}`;
 
-        const res = await fetch(endpoint, {
+        const requestBody = {
+          model: apiConfig.model || 'gpt-4o-mini',
+          temperature: role === 'retriever' ? 0.1 : 0.2,
+          max_tokens: apiConfig.maxTokens || (role === 'retriever' ? 500 : 1800),
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+        };
+        if (Array.isArray(tools) && tools.length > 0) {
+          requestBody.tools = tools;
+        }
+        if (toolChoice !== undefined && toolChoice !== null) {
+          requestBody.tool_choice = toolChoice;
+        }
+
+        const fetchFn = apiConfig.fetchImpl || fetch;
+        const res = await fetchFn(endpoint, {
           method: 'POST',
           headers,
           signal: timeoutCtrl.signal,
-          body: JSON.stringify({
-            model: apiConfig.model || 'gpt-4o-mini',
-            temperature: role === 'retriever' ? 0.1 : 0.2,
-            max_tokens: apiConfig.maxTokens || (role === 'retriever' ? 500 : 1800),
-            messages: [
-              { role: 'system', content: systemPrompt },
-              { role: 'user', content: userPrompt },
-            ],
-          }),
+          body: JSON.stringify(requestBody),
         });
 
         if (!res.ok) {
           throw new Error(`HTTP ${res.status}: ${(await res.text()).slice(0, 180)}`);
         }
         const data = await res.json();
+        rawResult = data;
         rawContent = data?.choices?.[0]?.message?.content || '';
       }
 
       if (signal?.aborted) throw new Error('ABORTED_BY_USER');
       if (raceGuard && !raceGuard()) throw new Error('RACE_GUARD_ABORTED');
+      if (returnRawChoice) {
+        return normalizeRawChoiceResponse(rawResult);
+      }
       return parseRobustJson(rawContent);
     } catch (err) {
       if (signal?.aborted && !timedOut) {

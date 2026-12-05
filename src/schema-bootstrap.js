@@ -1,0 +1,607 @@
+/**
+ * ArcLedger v2 AI Card Schema Bootstrap & Table Templates
+ *
+ * Proposes card-specific custom ledger tables + initial world/NPC seeds while respecting
+ * MVU-managed fields (read-only deduplication) and P0 entity/field locks.
+ *
+ * Pure Vanilla ES Module (zero build step, zero third-party dependencies).
+ */
+
+import { detectMVUEnvironment } from './mvu-bridge.js';
+import {
+  callSecondaryLLM,
+  parseRobustJson,
+  detectSafetyRefusal,
+} from './llm-agents.js';
+import {
+  upsertCustomTableSchema,
+  deleteCustomTableSchema,
+} from './ledger-store.js';
+import { generateShortUid } from './message-key.js';
+
+const MAX_WORLDBOOK_DIGEST_CHARS = 6000;
+const VALID_COLUMN_TYPES = new Set(['string', 'number', 'boolean', 'enum', 'array']);
+const VALID_PEER_TIERS = new Set(['transient', 'recurring', 'core']);
+const VALID_PEER_STATUSES = new Set(['active', 'dormant', 'deceased', 'merged']);
+
+function dedupeStrings(arr) {
+  if (!Array.isArray(arr)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of arr) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function flattenLeafKeys(obj, prefix = '', out = []) {
+  if (!obj || typeof obj !== 'object') return out;
+  if (Array.isArray(obj)) {
+    if (prefix) out.push(prefix);
+    return out;
+  }
+  const entries = Object.entries(obj);
+  if (entries.length === 0) {
+    if (prefix) out.push(prefix);
+    return out;
+  }
+  for (const [key, val] of entries) {
+    const cleanKey = String(key).trim();
+    if (!cleanKey) continue;
+    const path = prefix ? `${prefix}.${cleanKey}` : cleanKey;
+    if (val !== null && typeof val === 'object' && !Array.isArray(val)) {
+      flattenLeafKeys(val, path, out);
+    } else {
+      out.push(path);
+    }
+  }
+  return dedupeStrings(out);
+}
+
+function buildWorldbookDigest(worldInfoEntries, maxChars = MAX_WORLDBOOK_DIGEST_CHARS) {
+  if (typeof worldInfoEntries === 'string') {
+    return worldInfoEntries.trim().slice(0, maxChars);
+  }
+  if (!Array.isArray(worldInfoEntries) || worldInfoEntries.length === 0) {
+    return '';
+  }
+
+  const parts = [];
+  let totalLen = 0;
+  const separator = '\n---\n';
+
+  for (const entry of worldInfoEntries) {
+    if (!entry) continue;
+    if (typeof entry === 'object' && (entry.disable === true || entry.enabled === false)) {
+      continue;
+    }
+
+    let formatted = '';
+    if (typeof entry === 'string') {
+      formatted = entry.trim();
+    } else if (typeof entry === 'object') {
+      const title = String(
+        entry.comment ||
+          entry.title ||
+          (Array.isArray(entry.key) ? entry.key.join(', ') : '') ||
+          (Array.isArray(entry.keys) ? entry.keys.join(', ') : '') ||
+          '',
+      ).trim();
+      const body = String(entry.content || entry.entry || '').trim();
+      if (!title && !body) continue;
+      formatted = title ? `[${title}] ${body}` : body;
+    }
+
+    if (!formatted) continue;
+
+    const neededSep = parts.length > 0 ? separator.length : 0;
+    const remaining = maxChars - totalLen - neededSep;
+    if (remaining <= 0) break;
+
+    if (formatted.length <= remaining) {
+      parts.push(formatted);
+      totalLen += neededSep + formatted.length;
+    } else {
+      parts.push(formatted.slice(0, remaining));
+      totalLen = maxChars;
+      break;
+    }
+  }
+
+  return parts.join(separator).slice(0, maxChars);
+}
+
+function buildCharacterCardDigest(characterCard) {
+  if (!characterCard) return {};
+  if (typeof characterCard === 'string') {
+    return { summary: characterCard.trim().slice(0, 3000) };
+  }
+  if (typeof characterCard !== 'object') return {};
+
+  const data = characterCard.data && typeof characterCard.data === 'object' ? characterCard.data : characterCard;
+  const pick = (val, limit) => (typeof val === 'string' ? val.trim().slice(0, limit) : '');
+
+  return {
+    name: pick(characterCard.name || data.name, 120),
+    description: pick(characterCard.description || data.description, 2500),
+    personality: pick(characterCard.personality || data.personality, 1200),
+    scenario: pick(characterCard.scenario || data.scenario, 1500),
+    first_mes: pick(characterCard.first_mes || data.first_mes, 1200),
+  };
+}
+
+function normalizeTableId(rawId, usedIds, index) {
+  let slug = String(rawId || '')
+    .trim()
+    .replace(/^tbl_/i, '')
+    .replace(/[\s./]+/g, '_')
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .replace(/_+/g, '_')
+    .replace(/^[_-]+|[_-]+$/g, '');
+
+  if (!slug) {
+    slug = `custom_${index + 1}`;
+  }
+
+  const baseId = `tbl_${slug}`;
+  let candidate = baseId;
+  let suffix = 2;
+  while (usedIds.has(candidate)) {
+    candidate = `${baseId}_${suffix}`;
+    suffix++;
+  }
+  usedIds.add(candidate);
+  return candidate;
+}
+
+function normalizeCustomTableSchema(raw, usedIds, index, defaultCreatedBy = 'ai_bootstrap') {
+  if (!raw || typeof raw !== 'object') return null;
+
+  const rawCols = Array.isArray(raw.columns) ? raw.columns : [];
+  const seenColKeys = new Set();
+  const columns = [];
+  for (const col of rawCols) {
+    if (!col || typeof col !== 'object') continue;
+    const key = String(col.key || '').trim();
+    if (!key || seenColKeys.has(key)) continue;
+    seenColKeys.add(key);
+    const typeCandidate = String(col.type || 'string').trim().toLowerCase();
+    columns.push({
+      key,
+      label: String(col.label || key).trim() || key,
+      type: VALID_COLUMN_TYPES.has(typeCandidate) ? typeCandidate : 'string',
+      required: Boolean(col.required),
+    });
+  }
+
+  if (columns.length === 0) return null;
+
+  const tableId = normalizeTableId(raw.tableId || raw.id || raw.name, usedIds, index);
+  const rawPk = String(raw.primaryKey || '').trim();
+  const primaryKey = seenColKeys.has(rawPk) ? rawPk : columns[0].key;
+  const maxRowsNum = Number(raw.maxRowsInPrefix);
+
+  return {
+    tableId,
+    name: String(raw.name || tableId).trim() || tableId,
+    description: String(raw.description || '').trim(),
+    primaryKey,
+    columns,
+    updateRule: String(raw.updateRule || '').trim(),
+    injectInPrefix: raw.injectInPrefix !== false,
+    maxRowsInPrefix: Number.isFinite(maxRowsNum) && maxRowsNum > 0 ? Math.floor(maxRowsNum) : 20,
+    createdBy: String(raw.createdBy || defaultCreatedBy).trim() || defaultCreatedBy,
+  };
+}
+
+function normalizeTableList(rawTables, defaultCreatedBy = 'ai_bootstrap') {
+  if (!Array.isArray(rawTables)) return [];
+  const usedIds = new Set();
+  const normalized = [];
+  for (let i = 0; i < rawTables.length; i++) {
+    const schema = normalizeCustomTableSchema(rawTables[i], usedIds, i, defaultCreatedBy);
+    if (schema) normalized.push(schema);
+  }
+  return normalized;
+}
+
+function isFieldLocked(entity, field) {
+  if (!entity) return false;
+  if (entity.userLocked === true) return true;
+  return Array.isArray(entity.lockedFields) && entity.lockedFields.includes(field);
+}
+
+function patchUnlockedFields(target, source, fields) {
+  if (!target || target.userLocked === true || !source || typeof source !== 'object') return false;
+  let changed = false;
+  for (const field of fields) {
+    if (source[field] === undefined) continue;
+    if (isFieldLocked(target, field)) continue;
+    if (JSON.stringify(target[field]) !== JSON.stringify(source[field])) {
+      target[field] = Array.isArray(source[field]) ? [...source[field]] : source[field];
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/* ==================== Exported Public API ==================== */
+
+/**
+ * Analyzes a character card, worldbook entries, detected MVU variables, and optional
+ * user instructions to propose custom ledger table schemas & initial seeds.
+ */
+export async function proposeCardSchemas({
+  characterCard,
+  worldInfoEntries = [],
+  mvuResult = null,
+  userRequest = '',
+  apiConfig,
+  signal,
+} = {}) {
+  let resolvedMvu = mvuResult;
+  if (!resolvedMvu && Array.isArray(worldInfoEntries) && worldInfoEntries.length > 0) {
+    resolvedMvu = await detectMVUEnvironment({ worldInfoEntries });
+  }
+
+  const statSample = resolvedMvu?.statDataSample ?? resolvedMvu?.statData ?? null;
+  const skippedMvuFields = dedupeStrings([
+    ...(statSample ? flattenLeafKeys(statSample) : []),
+    ...(Array.isArray(resolvedMvu?.trackedKeys) ? resolvedMvu.trackedKeys : []),
+  ]);
+
+  const worldbookDigest = buildWorldbookDigest(worldInfoEntries, MAX_WORLDBOOK_DIGEST_CHARS);
+  const cardDigest = buildCharacterCardDigest(characterCard);
+  const cleanUserRequest = String(userRequest || '').trim();
+
+  const systemPrompt = `你是 ArcLedger v2 角色扮演记忆系统的「卡片结构引导器 (Card Schema Bootstrapper)」。
+请仅输出合法 JSON 对象，禁止输出额外解释或文学描写。
+任务：
+1. 根据角色卡设定、世界书摘要与用户补充需求，设计最适合本卡长期游玩追踪的自定义状态表（tables[]）。
+2. 严禁重复追踪已在 skippedMvuFields 中列出的 MVU 变量字段！若某数值已由 MVU 管理，不要再为它建表或建列。
+3. 每张表必须拥有唯一 ASCII 标识 tableId（严格匹配 /^tbl_[a-zA-Z0-9_-]+$/）、非空 columns[]，以及存在于 columns[].key 中的 primaryKey。
+4. 可按需在 disableBuiltins 中列出本卡不需要的内置模块（如 "items" / "factions" / "locations"）。
+5. 可按需在 initialSeeds 中提供角色卡与世界书明确已存在的初始 peers、locations、factions。`;
+
+  const userPrompt = JSON.stringify({
+    characterCard: cardDigest,
+    worldbookDigest,
+    skippedMvuFields,
+    userRequest: cleanUserRequest,
+    requiredOutputSchema: {
+      tables: [
+        {
+          tableId: 'tbl_example',
+          name: '表名',
+          description: '用途说明',
+          primaryKey: 'id',
+          columns: [
+            { key: 'id', label: '编号', type: 'string', required: true },
+            { key: 'status', label: '状态', type: 'enum', required: false },
+          ],
+          updateRule: '何时新增或更新行',
+          injectInPrefix: true,
+          maxRowsInPrefix: 20,
+        },
+      ],
+      disableBuiltins: [],
+      initialSeeds: {
+        peers: [{ id: 'peer_example', name: '角色名', tier: 'core', summary: '简介' }],
+        locations: [{ id: 'loc_example', name: '地点名', status: '当前状态', description: '简介' }],
+        factions: [{ id: 'fac_example', name: '势力名', stance: '立场', description: '简介' }],
+      },
+    },
+  });
+
+  const choice = await callSecondaryLLM({
+    role: 'schema_bootstrap',
+    systemPrompt,
+    userPrompt,
+    apiConfig,
+    signal,
+    returnRawChoice: true,
+  });
+
+  const refusal = detectSafetyRefusal(choice.content);
+  if (refusal.refused) {
+    throw new Error(`LLM safety refusal during schema bootstrap (${refusal.matchedPattern})`);
+  }
+
+  const parsed = parseRobustJson(choice.content);
+  const tables = normalizeTableList(parsed.tables, 'ai_bootstrap');
+  const disableBuiltins = dedupeStrings(parsed.disableBuiltins ?? parsed.disabledBuiltins ?? []);
+
+  const rawSeeds = parsed.initialSeeds && typeof parsed.initialSeeds === 'object' ? parsed.initialSeeds : {};
+  const filterPlainObjects = arr => (Array.isArray(arr) ? arr.filter(x => x && typeof x === 'object' && !Array.isArray(x)) : []);
+
+  return {
+    tables,
+    disableBuiltins,
+    initialSeeds: {
+      peers: filterPlainObjects(rawSeeds.peers),
+      locations: filterPlainObjects(rawSeeds.locations),
+      factions: filterPlainObjects(rawSeeds.factions),
+    },
+    skippedMvuFields,
+  };
+}
+
+/**
+ * Applies a schema proposal to a v2 ledger in 'append' or 'replace' mode.
+ * Respects selectedTableIds filtering, records disabledBuiltins, and seeds initial
+ * peers/locations/factions without overwriting existing locked entities or locked fields.
+ */
+export function applySchemaProposal(ledger, proposal, { mode = 'append', selectedTableIds } = {}) {
+  if (!ledger || typeof ledger !== 'object') {
+    throw new Error('applySchemaProposal requires a valid ledger');
+  }
+  if (!ledger.customTables || typeof ledger.customTables !== 'object') ledger.customTables = {};
+  if (!ledger.peers || typeof ledger.peers !== 'object') ledger.peers = {};
+  if (!ledger.worldState || typeof ledger.worldState !== 'object') {
+    ledger.worldState = { locations: [], factions: [], items: [] };
+  }
+  if (!Array.isArray(ledger.worldState.locations)) ledger.worldState.locations = [];
+  if (!Array.isArray(ledger.worldState.factions)) ledger.worldState.factions = [];
+  if (!Array.isArray(ledger.disabledBuiltins)) ledger.disabledBuiltins = [];
+
+  const isReplace = mode === 'replace';
+  const rawTables = Array.isArray(proposal?.tables) ? proposal.tables : [];
+  const selectedSet = Array.isArray(selectedTableIds) ? new Set(selectedTableIds) : null;
+  const filteredRawTables = selectedSet
+    ? rawTables.filter(t => t && typeof t === 'object' && selectedSet.has(t.tableId))
+    : rawTables;
+
+  const normalizedTables = normalizeTableList(filteredRawTables, 'ai_bootstrap');
+
+  let replacedCount = 0;
+  const addedTables = [];
+
+  if (isReplace) {
+    for (const existingId of Object.keys(ledger.customTables)) {
+      if (deleteCustomTableSchema(ledger, existingId)) {
+        replacedCount++;
+      }
+    }
+    ledger.disabledBuiltins = [];
+  }
+
+  for (const schema of normalizedTables) {
+    if (!isReplace && Object.prototype.hasOwnProperty.call(ledger.customTables, schema.tableId)) {
+      replacedCount++;
+    }
+    upsertCustomTableSchema(ledger, schema);
+    addedTables.push(schema.tableId);
+  }
+
+  const incomingDisabled = dedupeStrings(proposal?.disableBuiltins ?? proposal?.disabledBuiltins ?? []);
+  ledger.disabledBuiltins = isReplace
+    ? incomingDisabled
+    : dedupeStrings([...ledger.disabledBuiltins, ...incomingDisabled]);
+
+  let seededCount = 0;
+  const seeds = proposal?.initialSeeds && typeof proposal.initialSeeds === 'object' ? proposal.initialSeeds : {};
+
+  // 1. Seed peers without overwriting locked entities/fields
+  for (const seed of Array.isArray(seeds.peers) ? seeds.peers : []) {
+    if (!seed || typeof seed !== 'object') continue;
+    const rawId = typeof seed.id === 'string' ? seed.id.trim() : '';
+    const rawName = typeof seed.name === 'string' ? seed.name.trim() : '';
+    if (!rawId && !rawName) continue;
+
+    const existing =
+      (rawId ? ledger.peers[rawId] : null) ||
+      (!rawId && rawName ? Object.values(ledger.peers).find(p => p && p.name === rawName) : null);
+    const id = existing?.id || rawId || generateShortUid('peer');
+    const name = rawName || id;
+    if (existing) {
+      if (existing.userLocked === true) continue;
+      const patch = {};
+      if (seed.name !== undefined) patch.name = String(seed.name).trim();
+      if (Array.isArray(seed.aliases)) patch.aliases = dedupeStrings([...(existing.aliases || []), ...seed.aliases]);
+      if (VALID_PEER_TIERS.has(seed.tier)) patch.tier = seed.tier;
+      if (VALID_PEER_STATUSES.has(seed.status)) patch.status = seed.status;
+      if (Array.isArray(seed.factionIds)) patch.factionIds = dedupeStrings([...(existing.factionIds || []), ...seed.factionIds]);
+      if (seed.currentLocationId !== undefined) patch.currentLocationId = seed.currentLocationId;
+      if (seed.summary !== undefined) patch.summary = String(seed.summary);
+      if (seed.currentMindset !== undefined) patch.currentMindset = String(seed.currentMindset);
+
+      if (
+        patchUnlockedFields(existing, patch, [
+          'name',
+          'aliases',
+          'tier',
+          'status',
+          'factionIds',
+          'currentLocationId',
+          'summary',
+          'currentMindset',
+        ])
+      ) {
+        seededCount++;
+      }
+    } else {
+      ledger.peers[id] = {
+        id,
+        name,
+        aliases: dedupeStrings(seed.aliases),
+        tier: VALID_PEER_TIERS.has(seed.tier) ? seed.tier : 'recurring',
+        status: VALID_PEER_STATUSES.has(seed.status) ? seed.status : 'active',
+        mergedInto: null,
+        factionIds: dedupeStrings(seed.factionIds),
+        currentLocationId: seed.currentLocationId ?? null,
+        sourceFloor: null,
+        lastSeenFloor: null,
+        mentionCount: 0,
+        interactionCount: 0,
+        summary: typeof seed.summary === 'string' ? seed.summary : '',
+        currentMindset: typeof seed.currentMindset === 'string' ? seed.currentMindset : '',
+        epistemicNotes: [],
+        lockedFields: [],
+        fieldLockFloors: {},
+        userLocked: false,
+      };
+      seededCount++;
+    }
+  }
+
+  // 2. Seed locations without overwriting locked entities/fields
+  const locationFields = ['name', 'status', 'factionIds', 'clues', 'description'];
+  for (const seed of Array.isArray(seeds.locations) ? seeds.locations : []) {
+    if (!seed || typeof seed !== 'object') continue;
+    const rawId = typeof seed.id === 'string' ? seed.id.trim() : '';
+    const rawName = typeof seed.name === 'string' ? seed.name.trim() : '';
+    if (!rawId && !rawName) continue;
+
+    const existing = ledger.worldState.locations.find(
+      loc => (rawId && loc.id === rawId) || (!rawId && rawName && loc.name === rawName),
+    );
+    if (existing) {
+      if (existing.userLocked === true) continue;
+      if (patchUnlockedFields(existing, seed, locationFields)) {
+        seededCount++;
+      }
+    } else {
+      const entry = {
+        id: rawId || generateShortUid('loc'),
+        name: rawName || rawId,
+        sourceFloor: null,
+        lockedFields: [],
+        fieldLockFloors: {},
+        userLocked: false,
+      };
+      for (const f of locationFields) {
+        if (seed[f] !== undefined) {
+          entry[f] = Array.isArray(seed[f]) ? [...seed[f]] : seed[f];
+        }
+      }
+      ledger.worldState.locations.push(entry);
+      seededCount++;
+    }
+  }
+
+  // 3. Seed factions without overwriting locked entities/fields
+  const factionFields = ['name', 'stance', 'relationsSummary', 'currentActivity', 'description'];
+  for (const seed of Array.isArray(seeds.factions) ? seeds.factions : []) {
+    if (!seed || typeof seed !== 'object') continue;
+    const rawId = typeof seed.id === 'string' ? seed.id.trim() : '';
+    const rawName = typeof seed.name === 'string' ? seed.name.trim() : '';
+    if (!rawId && !rawName) continue;
+
+    const existing = ledger.worldState.factions.find(
+      fac => (rawId && fac.id === rawId) || (!rawId && rawName && fac.name === rawName),
+    );
+    if (existing) {
+      if (existing.userLocked === true) continue;
+      if (patchUnlockedFields(existing, seed, factionFields)) {
+        seededCount++;
+      }
+    } else {
+      const entry = {
+        id: rawId || generateShortUid('fac'),
+        name: rawName || rawId,
+        sourceFloor: null,
+        lockedFields: [],
+        fieldLockFloors: {},
+        userLocked: false,
+      };
+      for (const f of factionFields) {
+        if (seed[f] !== undefined) {
+          entry[f] = Array.isArray(seed[f]) ? [...seed[f]] : seed[f];
+        }
+      }
+      ledger.worldState.factions.push(entry);
+      seededCount++;
+    }
+  }
+
+  ledger.staticPrefixSnapshot = null;
+  ledger.updatedAt = Date.now();
+
+  return {
+    addedTables,
+    replacedCount,
+    seededCount,
+  };
+}
+
+/**
+ * Serializes all custom table schemas (without chat rows) as portable JSON templates.
+ */
+export function exportTableTemplates(ledger) {
+  const tables = Object.values(ledger?.customTables || {})
+    .filter(t => t && t.schema && typeof t.schema === 'object')
+    .map(t => ({
+      tableId: t.schema.tableId,
+      name: t.schema.name,
+      description: t.schema.description || '',
+      primaryKey: t.schema.primaryKey,
+      columns: Array.isArray(t.schema.columns) ? t.schema.columns.map(c => ({ ...c })) : [],
+      updateRule: t.schema.updateRule || '',
+      injectInPrefix: t.schema.injectInPrefix !== false,
+      maxRowsInPrefix: Number.isFinite(t.schema.maxRowsInPrefix) ? t.schema.maxRowsInPrefix : 20,
+      createdBy: t.schema.createdBy || 'user',
+    }));
+
+  const payload = {
+    format: 'arc-ledger-table-templates',
+    schemaVersion: 2,
+    tables,
+    disabledBuiltins: dedupeStrings(ledger?.disabledBuiltins || []),
+  };
+
+  return JSON.stringify(payload, null, 2);
+}
+
+/**
+ * Imports table templates JSON into a v2 ledger in 'append' or 'replace' mode.
+ */
+export function importTableTemplates(ledger, jsonText, { mode = 'append' } = {}) {
+  if (!ledger || typeof ledger !== 'object') {
+    throw new Error('importTableTemplates requires a valid ledger');
+  }
+  if (!ledger.customTables || typeof ledger.customTables !== 'object') ledger.customTables = {};
+  if (!Array.isArray(ledger.disabledBuiltins)) ledger.disabledBuiltins = [];
+
+  let parsed;
+  try {
+    parsed = typeof jsonText === 'string' ? JSON.parse(jsonText) : jsonText;
+  } catch (err) {
+    throw new Error(`Invalid table templates JSON: ${err.message}`);
+  }
+
+  const rawTables = Array.isArray(parsed) ? parsed : parsed?.tables;
+  if (!Array.isArray(rawTables)) {
+    throw new Error('Invalid table templates JSON: missing tables array');
+  }
+
+  const normalizedTables = normalizeTableList(rawTables, 'template_import');
+  const isReplace = mode === 'replace';
+
+  if (isReplace) {
+    for (const existingId of Object.keys(ledger.customTables)) {
+      deleteCustomTableSchema(ledger, existingId);
+    }
+  }
+
+  const importedTables = [];
+  for (const schema of normalizedTables) {
+    upsertCustomTableSchema(ledger, schema);
+    importedTables.push(schema.tableId);
+  }
+
+  if (parsed && !Array.isArray(parsed) && Array.isArray(parsed.disabledBuiltins)) {
+    const incomingDisabled = dedupeStrings(parsed.disabledBuiltins);
+    ledger.disabledBuiltins = isReplace
+      ? incomingDisabled
+      : dedupeStrings([...ledger.disabledBuiltins, ...incomingDisabled]);
+  }
+
+  ledger.staticPrefixSnapshot = null;
+  ledger.updatedAt = Date.now();
+
+  return { importedTables };
+}
