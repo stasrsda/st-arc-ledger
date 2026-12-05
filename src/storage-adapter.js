@@ -15,6 +15,7 @@ export const IDB_VERSION = 1;
 export const LEDGER_STORE = 'ledgers';
 export const TEMPLATE_STORE = 'schema_templates';
 export const MAX_IMPORT_BYTES = 20 * 1024 * 1024;
+export const MAX_THIN_REF_BYTES = 500;
 export const DEFAULT_DEBOUNCE_MS = 1500;
 
 const ASCII_FILENAME_RE = /^arcledger_[a-zA-Z0-9_-]+\.json$/;
@@ -67,16 +68,31 @@ function encodeUtf8Base64(str) {
   return btoa(binary);
 }
 
-function compactBoundChatId(chatId) {
+function utf8ByteLength(str) {
+  return textEncoder.encode(String(str ?? '')).byteLength;
+}
+
+function exceedsImportLimit(str) {
+  if (str.length > MAX_IMPORT_BYTES) return true;
+  if (str.length * 3 <= MAX_IMPORT_BYTES) return false;
+  return utf8ByteLength(str) > MAX_IMPORT_BYTES;
+}
+
+function compactBoundChatId(chatId, maxBytes = 140) {
   const raw = String(chatId ?? '');
-  if (utf8ByteLength(raw) <= 240) return raw;
+  if (utf8ByteLength(raw) <= maxBytes) return raw;
   return `h_${fnv1aHash(raw)}_${raw.length}`;
 }
 
-function utf8ByteLength(str) {
-  if (str.length > MAX_IMPORT_BYTES) return str.length;
-  if (str.length * 3 <= MAX_IMPORT_BYTES) return str.length;
-  return textEncoder.encode(str).byteLength;
+function compactLedgerId(ledgerId, maxBytes = 96) {
+  const raw = String(ledgerId ?? '');
+  if (utf8ByteLength(raw) <= maxBytes) return raw;
+  const slug = raw
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 24);
+  const hash = fnv1aHash(raw);
+  return slug ? `${slug}_${hash}_${raw.length}` : `lg_${hash}_${raw.length}`;
 }
 
 /**
@@ -163,15 +179,16 @@ function createNativeIdbBackend() {
     if (!db) return fallbackOp();
     try {
       const tx = db.transaction(storeName, mode);
-      const store = tx.objectStore(storeName);
-      const result = await operation(store);
-      if (mode === 'readwrite') {
-        await new Promise((resolve, reject) => {
+      const txDone = mode === 'readwrite'
+        ? new Promise((resolve, reject) => {
           tx.oncomplete = () => resolve();
           tx.onerror = () => reject(tx.error || new Error('IndexedDB transaction failed'));
           tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
-        });
-      }
+        })
+        : Promise.resolve();
+      const store = tx.objectStore(storeName);
+      const result = await operation(store);
+      await txDone;
       return result;
     } catch {
       return fallbackOp();
@@ -256,15 +273,22 @@ function resolveStoreBackend(customIdb) {
 }
 
 function buildThinRef(ledger, fileName, boundChatId) {
-  return {
+  const ref = {
     schemaVersion: SCHEMA_VERSION,
-    ledgerId: ledger.ledgerId,
+    ledgerId: compactLedgerId(ledger.ledgerId),
     fileName,
     boundChatId: compactBoundChatId(boundChatId),
     lastArchivedFloor: ledger.lastArchivedFloor,
     updatedAt: ledger.updatedAt,
     contentHash: ledger.contentHash,
   };
+  if (utf8ByteLength(JSON.stringify(ref)) >= MAX_THIN_REF_BYTES) {
+    ref.boundChatId = `h_${fnv1aHash(String(boundChatId ?? ''))}`;
+  }
+  if (utf8ByteLength(JSON.stringify(ref)) >= MAX_THIN_REF_BYTES) {
+    ref.ledgerId = `lg_${fnv1aHash(String(ledger.ledgerId ?? ''))}`;
+  }
+  return ref;
 }
 
 /**
@@ -456,7 +480,7 @@ export function createStorageAdapter({
       throw new Error('saveLedger requires a valid ledger object');
     }
 
-    let ledgerId = ledger.ledgerId || generateShortUid('lg');
+    let ledgerId = compactLedgerId(ledger.ledgerId || generateShortUid('lg'));
     const existingRef = isPlainObject(chatMetadata?.arc_ledger_ref) ? chatMetadata.arc_ledger_ref : null;
     const existingBound = ledger.boundChatId || (
       existingRef && existingRef.ledgerId === ledgerId ? existingRef.boundChatId : ''
@@ -465,7 +489,7 @@ export function createStorageAdapter({
     if (currentChatId && existingBound && compactBoundChatId(existingBound) !== compactBoundChatId(currentChatId)) {
       const cow = resolveBranchCopyOnWrite({ ledgerId, boundChatId: existingBound }, currentChatId);
       if (cow.branched) {
-        ledgerId = cow.ledgerId;
+        ledgerId = compactLedgerId(cow.ledgerId);
       }
     }
 
@@ -535,7 +559,7 @@ export function createStorageAdapter({
     if (typeof rawJson !== 'string') {
       throw new Error('Import pack must be a JSON string');
     }
-    if (utf8ByteLength(rawJson) > MAX_IMPORT_BYTES) {
+    if (exceedsImportLimit(rawJson)) {
       throw new Error('Import pack exceeds 20 MB size limit');
     }
 

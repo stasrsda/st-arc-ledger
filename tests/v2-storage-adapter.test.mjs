@@ -292,4 +292,181 @@ describe('storage-adapter', () => {
     assert.equal(byId.tpl_wuxia.name, '武侠江湖');
     assert.deepEqual(byId.tpl_modern.columns, ['职业', '存款']);
   });
+
+  it('enforces <500 UTF-8 bytes on arc_ledger_ref for 200-char CJK chatId and long custom ledgerId', async () => {
+    const remoteFiles = new Map();
+    const adapter = createStorageAdapter({
+      fetchImpl: async (url, opts) => {
+        if (url === '/api/files/upload') {
+          const body = JSON.parse(opts.body);
+          remoteFiles.set(body.name, body.data);
+          return { ok: true, status: 200, text: async () => '{}' };
+        }
+        if (url.startsWith('/user/files/')) {
+          const key = url.slice('/user/files/'.length);
+          if (!remoteFiles.has(key)) return { ok: false, status: 404, text: async () => '' };
+          return {
+            ok: true,
+            status: 200,
+            text: async () => Buffer.from(remoteFiles.get(key), 'base64').toString('utf8'),
+          };
+        }
+        throw new Error(`unexpected url ${url}`);
+      },
+      debounceMs: 0,
+    });
+
+    // 200 CJK chars (200 UTF-16 code units, 600 UTF-8 bytes)
+    const cjkChatId = '长'.repeat(200);
+    const chatMetaA = {};
+    const refA = await adapter.saveLedger(
+      {
+        schemaVersion: 2,
+        ledgerId: 'lg_cjk_test',
+        boundChatId: cjkChatId,
+        lastArchivedFloor: 3,
+        updatedAt: 1000,
+        observations: [],
+        peers: {},
+        relations: [],
+        threads: [],
+        customTables: {},
+      },
+      { chatMetadata: chatMetaA, currentChatId: cjkChatId, immediate: true },
+    );
+    assert.ok(Buffer.byteLength(JSON.stringify(chatMetaA.arc_ledger_ref), 'utf8') < 500);
+    assert.equal(adapter.resolveBranchCopyOnWrite(refA, cjkChatId).branched, false);
+
+    // Long custom ledgerId + 200-char CJK chatId combined
+    const longLedgerId = 'custom_ledger_'.repeat(25);
+    const chatMetaB = {};
+    const refB = await adapter.saveLedger(
+      {
+        schemaVersion: 2,
+        ledgerId: longLedgerId,
+        boundChatId: cjkChatId,
+        lastArchivedFloor: 8,
+        updatedAt: 2000,
+        observations: [{ id: 'obs_1', fact: '边界测试' }],
+        peers: {},
+        relations: [],
+        threads: [],
+        customTables: {},
+      },
+      { chatMetadata: chatMetaB, currentChatId: cjkChatId, immediate: true },
+    );
+    assert.ok(Buffer.byteLength(JSON.stringify(chatMetaB.arc_ledger_ref), 'utf8') < 500);
+    assert.match(refB.fileName, ASCII_FILENAME_RE);
+
+    const loaded = await adapter.loadLedger(chatMetaB.arc_ledger_ref, cjkChatId);
+    assert.equal(loaded.status, 'ok');
+    assert.equal(loaded.ledger.observations[0].fact, '边界测试');
+  });
+
+  it('registers IndexedDB tx.oncomplete before store.put executes so writes never miss completion', async () => {
+    const stores = {
+      ledgers: new Map(),
+      schema_templates: new Map(),
+    };
+    const listenerEvents = [];
+    const prevIndexedDB = globalThis.indexedDB;
+
+    globalThis.indexedDB = {
+      open() {
+        const openReq = {};
+        const db = {
+          objectStoreNames: { contains: () => true },
+          transaction(storeName, mode) {
+            const tx = {
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              objectStore() {
+                return {
+                  put(value, key) {
+                    const req = {};
+                    listenerEvents.push({
+                      op: 'put',
+                      mode,
+                      storeName,
+                      hasOnCompleteAtPut: typeof tx.oncomplete === 'function',
+                    });
+                    stores[storeName].set(key, value);
+                    queueMicrotask(() => {
+                      req.result = key;
+                      req.onsuccess?.();
+                      // Immediately fire tx.oncomplete in the same turn
+                      tx.oncomplete?.();
+                    });
+                    return req;
+                  },
+                  get(key) {
+                    const req = {};
+                    queueMicrotask(() => {
+                      req.result = stores[storeName].get(key);
+                      req.onsuccess?.();
+                    });
+                    return req;
+                  },
+                  getAll() {
+                    const req = {};
+                    queueMicrotask(() => {
+                      req.result = Array.from(stores[storeName].values());
+                      req.onsuccess?.();
+                    });
+                    return req;
+                  },
+                };
+              },
+            };
+            return tx;
+          },
+        };
+        queueMicrotask(() => {
+          openReq.result = db;
+          openReq.onsuccess?.();
+        });
+        return openReq;
+      },
+    };
+
+    try {
+      const adapter = createStorageAdapter({ fetchImpl: null, debounceMs: 0 });
+      const ref = await adapter.saveLedger(
+        {
+          schemaVersion: 2,
+          ledgerId: 'lg_idb_tx',
+          boundChatId: 'chat_idb',
+          lastArchivedFloor: 1,
+          updatedAt: 100,
+          observations: [],
+          peers: {},
+          relations: [],
+          threads: [],
+          customTables: {},
+        },
+        { currentChatId: 'chat_idb', immediate: true },
+      );
+      await adapter.saveTemplate('tpl_idb', { name: 'IDB模板' });
+
+      assert.equal(ref.ledgerId, 'lg_idb_tx');
+      assert.equal(listenerEvents.length, 2);
+      assert.equal(listenerEvents[0].hasOnCompleteAtPut, true);
+      assert.equal(listenerEvents[1].hasOnCompleteAtPut, true);
+
+      const loaded = await adapter.loadLedger(ref, 'chat_idb');
+      assert.equal(loaded.status, 'ok');
+      assert.equal(loaded.ledger.ledgerId, 'lg_idb_tx');
+
+      const templates = await adapter.listTemplates();
+      assert.equal(templates.length, 1);
+      assert.equal(templates[0].data.name, 'IDB模板');
+    } finally {
+      if (prevIndexedDB === undefined) {
+        delete globalThis.indexedDB;
+      } else {
+        globalThis.indexedDB = prevIndexedDB;
+      }
+    }
+  });
 });
