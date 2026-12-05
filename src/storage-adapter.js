@@ -186,6 +186,7 @@ function createNativeIdbBackend() {
           tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
         })
         : Promise.resolve();
+      txDone.catch(() => {});
       const store = tx.objectStore(storeName);
       const result = await operation(store);
       await txDone;

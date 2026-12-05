@@ -469,4 +469,87 @@ describe('storage-adapter', () => {
       }
     }
   });
+
+  it('prevents unhandledRejection when IndexedDB operation rejects before tx.onerror and falls back cleanly', async () => {
+    const prevIndexedDB = globalThis.indexedDB;
+    const unhandled = [];
+    const onUnhandled = reason => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+
+    globalThis.indexedDB = {
+      open() {
+        const openReq = {};
+        const db = {
+          objectStoreNames: { contains: () => true },
+          transaction() {
+            const tx = {
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              error: new Error('tx aborted after put failure'),
+              objectStore() {
+                return {
+                  put() {
+                    const req = { error: new Error('put failed') };
+                    queueMicrotask(() => {
+                      req.onerror?.();
+                      setTimeout(() => {
+                        tx.onerror?.();
+                      }, 0);
+                    });
+                    return req;
+                  },
+                  get() {
+                    const req = { error: new Error('idb read unavailable') };
+                    queueMicrotask(() => req.onerror?.());
+                    return req;
+                  },
+                };
+              },
+            };
+            return tx;
+          },
+        };
+        queueMicrotask(() => {
+          openReq.result = db;
+          openReq.onsuccess?.();
+        });
+        return openReq;
+      },
+    };
+
+    try {
+      const adapter = createStorageAdapter({ fetchImpl: null, debounceMs: 0 });
+      const ref = await adapter.saveLedger(
+        {
+          schemaVersion: 2,
+          ledgerId: 'lg_fallback',
+          boundChatId: 'chat_fb',
+          lastArchivedFloor: 2,
+          updatedAt: 300,
+          observations: [{ id: 'o1', fact: '内存兜底保存成功' }],
+          peers: {},
+          relations: [],
+          threads: [],
+          customTables: {},
+        },
+        { currentChatId: 'chat_fb', immediate: true },
+      );
+
+      // Wait a macrotask tick so delayed tx.onerror fires
+      await new Promise(resolve => setTimeout(resolve, 20));
+
+      assert.equal(unhandled.length, 0);
+      const loaded = await adapter.loadLedger(ref, 'chat_fb');
+      assert.equal(loaded.status, 'ok');
+      assert.equal(loaded.ledger.observations[0].fact, '内存兜底保存成功');
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      if (prevIndexedDB === undefined) {
+        delete globalThis.indexedDB;
+      } else {
+        globalThis.indexedDB = prevIndexedDB;
+      }
+    }
+  });
 });
