@@ -433,3 +433,149 @@ test('Reflector creates Epochs archiving observations without deletion and promo
   assert.equal(ledger.observations[0].archived, false);
 });
 
+test('Review Round 1 #1: sceneState preserves global P0 field locks on delete and prunes floor-bound fieldLockFloors across all entity types', () => {
+  const ledger = createEmptyLedger({ ledgerId: 'lg_r1_1', boundChatId: 'cr1_1' });
+  upsertCustomTableSchema(ledger, {
+    tableId: 'tbl_inv',
+    name: '行囊',
+    primaryKey: 'item',
+    columns: [{ key: 'item', label: '物品' }, { key: 'qty', label: '数量' }],
+  });
+
+  applyObserverDelta(ledger, 1, {
+    peerSignals: [{ id: 'p_su', name: '苏清寒', tier: 'recurring' }],
+    threads: [{ id: 'th_1', title: '密信', involvedPeers: ['p_su'], knownBy: ['user', 'p_su'] }],
+    relations: [{ id: 'rel_su', fromId: 'p_su', toId: 'user', surfaceAttitude: '冷淡' }],
+    worldUpdates: {
+      sceneState: { location: '青竹客栈', atmosphere: '宁静' },
+      locations: [{ id: 'loc_1', name: '青竹客栈', status: '安稳' }],
+    },
+    customTableOps: [{ tableId: 'tbl_inv', op: 'upsert', row: { item: '银两', qty: '10' } }],
+  }, { floorFingerprint: computeFingerprint('f1') });
+
+  // Global P0 lock on sceneState.location (sourceFloor: null) + floor-bound locks at floor 4 across entity types
+  setEntityFieldLock(ledger, 'sceneState', null, 'location', '永久禁地', { locked: true, sourceFloor: null });
+  setEntityFieldLock(ledger, 'sceneState', null, 'atmosphere', '血雨腥风', { locked: true, sourceFloor: 4 });
+  setEntityFieldLock(ledger, 'thread', 'th_1', 'title', '被删楼层锁标题', { locked: true, sourceFloor: 4 });
+  setEntityFieldLock(ledger, 'relation', 'rel_su', 'surfaceAttitude', '被删楼层态度', { locked: true, sourceFloor: 4 });
+  setEntityFieldLock(ledger, 'location', 'loc_1', 'status', '被删楼层状态', { locked: true, sourceFloor: 4 });
+  setEntityFieldLock(ledger, 'customTableRow', 'tbl_inv::银两', 'qty', '999', { locked: true, sourceFloor: 4 });
+
+  // Observer updates unlocked sceneState field at floor 4 (setting sceneState.sourceFloor = 4)
+  applyObserverDelta(ledger, 4, {
+    worldUpdates: { sceneState: { ongoingActivity: '对峙' } },
+  }, { floorFingerprint: computeFingerprint('f4') });
+  assert.equal(ledger.worldState.sceneState.location, '永久禁地');
+  assert.equal(ledger.worldState.sceneState.ongoingActivity, '对峙');
+
+  // Delete floor >= 3: global sceneState.location lock MUST survive, while floor-bound locks >= 3 are pruned across all types
+  truncateFromFloor(ledger, 3, { mode: 'delete' });
+
+  assert.equal(ledger.worldState.sceneState.location, '永久禁地');
+  assert.ok(ledger.worldState.sceneState.lockedFields.includes('location'));
+  assert.equal(ledger.worldState.sceneState.ongoingActivity, '');
+  assert.equal(ledger.worldState.sceneState.atmosphere, '');
+  assert.equal(ledger.worldState.sceneState.lockedFields.includes('atmosphere'), false);
+
+  assert.equal(ledger.threads[0].lockedFields.includes('title'), false);
+  assert.equal(ledger.relations[0].lockedFields.includes('surfaceAttitude'), false);
+  assert.equal(ledger.worldState.locations[0].lockedFields.includes('status'), false);
+  assert.equal(ledger.customTables.tbl_inv.rows[0].lockedFields.includes('qty'), false);
+});
+
+test('Review Round 1 #2 & #3: Observer customTable delete respects lockedFields and refill resetLocked clears updatedFloor>=cutoff row locks', () => {
+  const ledger = createEmptyLedger({ ledgerId: 'lg_r1_23', boundChatId: 'cr1_23' });
+  upsertCustomTableSchema(ledger, {
+    tableId: 'tbl_gear',
+    name: '装备',
+    primaryKey: 'name',
+    columns: [{ key: 'name', label: '名' }, { key: 'state', label: '态' }],
+  });
+
+  // Row created on floor 1, then field-locked (not userLocked)
+  applyObserverDelta(ledger, 1, {
+    customTableOps: [{ tableId: 'tbl_gear', op: 'upsert', row: { name: '青锋剑', state: '完好' } }],
+  }, { floorFingerprint: computeFingerprint('f1') });
+  setEntityFieldLock(ledger, 'customTableRow', 'tbl_gear::青锋剑', 'state', '神兵', { locked: true, sourceFloor: null });
+
+  // Observer tries to delete field-locked row on floor 4 -> MUST be blocked
+  applyObserverDelta(ledger, 4, {
+    customTableOps: [
+      { tableId: 'tbl_gear', op: 'upsert', row: { name: '青锋剑', owner: 'user' } },
+      { tableId: 'tbl_gear', op: 'delete', primaryKeyValue: '青锋剑' },
+    ],
+  }, { floorFingerprint: computeFingerprint('f4') });
+  const row = ledger.customTables.tbl_gear.rows.find(r => r.name === '青锋剑');
+  assert.ok(row, 'field-locked row must not be deleted by Observer');
+  assert.equal(row.state, '神兵');
+  assert.equal(row.updatedFloor, 4);
+
+  // Refill from floor 4 with resetLocked:true MUST clear locks on row created at floor 1 but modified at updatedFloor 4
+  truncateFromFloor(ledger, 4, { mode: 'refill', resetLocked: true });
+  const rowAfter = ledger.customTables.tbl_gear.rows.find(r => r.name === '青锋剑');
+  assert.ok(rowAfter);
+  assert.deepEqual(rowAfter.lockedFields, []);
+});
+
+test('Review Round 1 #4: truncating past openKnot.resolvedFloor reopens non-locked resolved knots', () => {
+  const ledger = createEmptyLedger({ ledgerId: 'lg_r1_4', boundChatId: 'cr1_4' });
+  applyObserverDelta(ledger, 1, {
+    peerSignals: [{ id: 'p_su', name: '苏清寒', tier: 'core' }],
+    relations: [{
+      fromId: 'p_su',
+      toId: 'user',
+      openKnots: [
+        { id: 'k_open', desc: '旧伤心结', sinceFloor: 1, status: 'open' },
+        { id: 'k_locked', desc: '手锁已解心结', sinceFloor: 1, status: 'open', userLocked: true },
+      ],
+    }],
+  }, { floorFingerprint: computeFingerprint('f1') });
+
+  // Floor 5 resolves k_open; manually mark k_locked resolved at floor 5 too
+  applyReflectorUpdate(ledger, {
+    relationUpdates: [{
+      fromId: 'p_su',
+      toId: 'user',
+      openKnots: [{ id: 'k_open', status: 'resolved', resolvedFloor: 5 }],
+    }],
+  }, { currentFloor: 5 });
+  const rel = ledger.relations[0];
+  rel.openKnots.find(k => k.id === 'k_locked').status = 'resolved';
+  rel.openKnots.find(k => k.id === 'k_locked').resolvedFloor = 5;
+
+  // Refill (resetLocked: false) from floor 4: k_open reopens, userLocked k_locked stays resolved
+  truncateFromFloor(ledger, 4, { mode: 'refill', resetLocked: false });
+  assert.equal(rel.openKnots.find(k => k.id === 'k_open').status, 'open');
+  assert.equal(rel.openKnots.find(k => k.id === 'k_open').resolvedFloor, undefined);
+  assert.equal(rel.openKnots.find(k => k.id === 'k_locked').status, 'resolved');
+
+  // Re-resolve k_open at floor 5, then delete floor 4 -> both reopen on delete
+  rel.openKnots.find(k => k.id === 'k_open').status = 'resolved';
+  rel.openKnots.find(k => k.id === 'k_open').resolvedFloor = 5;
+  truncateFromFloor(ledger, 4, { mode: 'delete' });
+  assert.equal(rel.openKnots.find(k => k.id === 'k_open').status, 'open');
+  assert.equal(rel.openKnots.find(k => k.id === 'k_open').resolvedFloor, undefined);
+  assert.equal(rel.openKnots.find(k => k.id === 'k_locked').status, 'open');
+});
+
+test('Review Round 1 #5: Observation re-upsert preserves field-level P0 locks and locked field values', () => {
+  const ledger = createEmptyLedger({ ledgerId: 'lg_r1_5', boundChatId: 'cr1_5' });
+  applyObserverDelta(ledger, 2, {
+    observations: [{ id: 'obs_2', frame: 'present', fact: '初版事实', priority: 'normal', knownBy: ['user', 'p_su'] }],
+  }, { floorFingerprint: computeFingerprint('f2') });
+
+  setEntityFieldLock(ledger, 'observation', 'obs_2', 'fact', '玩家锁定真相', { locked: true, sourceFloor: null });
+
+  // Observer re-upserts obs_2 trying to overwrite locked fact while updating unlocked priority
+  applyObserverDelta(ledger, 2, {
+    observations: [{ id: 'obs_2', frame: 'present', fact: 'AI企图覆盖', priority: 'high', knownBy: ['user', 'p_su'] }],
+  }, { floorFingerprint: computeFingerprint('f2') });
+
+  const obs = ledger.observations.find(o => o.id === 'obs_2');
+  assert.equal(obs.fact, '玩家锁定真相');
+  assert.equal(obs.priority, 'high');
+  assert.ok(obs.lockedFields.includes('fact'));
+  assert.equal(obs.fieldLockFloors.fact, null);
+});
+
+

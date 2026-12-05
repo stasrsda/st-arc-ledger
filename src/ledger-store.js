@@ -61,6 +61,22 @@ function hasAnyLock(entity) {
   return Boolean(entity.userLocked) || (Array.isArray(entity.lockedFields) && entity.lockedFields.length > 0);
 }
 
+function pruneFloorBoundFieldLocks(entity, cutoff) {
+  if (!entity || !entity.fieldLockFloors || typeof entity.fieldLockFloors !== 'object') return;
+  for (const [field, lockFloor] of Object.entries(entity.fieldLockFloors)) {
+    if (lockFloor !== null && lockFloor !== undefined && lockFloor >= cutoff) {
+      entity.lockedFields = (entity.lockedFields || []).filter(x => x !== field);
+      delete entity.fieldLockFloors[field];
+    }
+  }
+}
+
+function hasGlobalFieldLock(entity, field) {
+  if (!entity || !Array.isArray(entity.lockedFields) || !entity.lockedFields.includes(field)) return false;
+  const lockFloor = entity.fieldLockFloors?.[field];
+  return lockFloor === null || lockFloor === undefined;
+}
+
 function applyUnlockedFields(target, patch, allowedFields) {
   if (!target || target.userLocked === true || !patch || typeof patch !== 'object') return false;
   let changed = false;
@@ -581,10 +597,20 @@ export function truncateFromFloor(ledger, fromFloor, { mode = 'delete', resetLoc
   for (const obs of ledger.observations || []) {
     const sf = obs?.sourceFloor;
     if (sf !== null && sf !== undefined && sf >= cutoff) {
-      if (dropLocked || !obs.userLocked) {
+      if (dropLocked || !hasAnyLock(obs)) {
         removedCount++;
         continue;
       }
+    }
+    if (isDelete) {
+      pruneFloorBoundFieldLocks(obs, cutoff);
+    } else if (resetLocked && ((obs.updatedFloor ?? -1) >= cutoff || (sf ?? -1) >= cutoff)) {
+      obs.lockedFields = [];
+      obs.fieldLockFloors = {};
+      obs.userLocked = false;
+    }
+    if (obs.updatedFloor != null && obs.updatedFloor >= cutoff) {
+      obs.updatedFloor = Math.max(sf ?? -1, cutoff - 1);
     }
     nextObs.push(obs);
   }
@@ -624,6 +650,9 @@ export function truncateFromFloor(ledger, fromFloor, { mode = 'delete', resetLoc
         continue;
       }
     }
+    if (isDelete) {
+      pruneFloorBoundFieldLocks(thread, cutoff);
+    }
     if (thread.resolvedFloor !== null && thread.resolvedFloor !== undefined && thread.resolvedFloor >= cutoff) {
       if (dropLocked || !isFieldLocked(thread, 'status')) {
         thread.status = 'open';
@@ -653,14 +682,9 @@ export function truncateFromFloor(ledger, fromFloor, { mode = 'delete', resetLoc
       }
     }
     // Prune floor-bound field locks on delete; clear locks on touched peers when refill + resetLocked
-    if (isDelete && peer.fieldLockFloors) {
-      for (const [f, lockFloor] of Object.entries(peer.fieldLockFloors)) {
-        if (lockFloor !== null && lockFloor !== undefined && lockFloor >= cutoff) {
-          peer.lockedFields = (peer.lockedFields || []).filter(x => x !== f);
-          delete peer.fieldLockFloors[f];
-        }
-      }
-    } else if (!isDelete && resetLocked && ((peer.lastSeenFloor ?? -1) >= cutoff || (sf ?? -1) >= cutoff)) {
+    if (isDelete) {
+      pruneFloorBoundFieldLocks(peer, cutoff);
+    } else if (resetLocked && ((peer.lastSeenFloor ?? -1) >= cutoff || (sf ?? -1) >= cutoff)) {
       peer.lockedFields = [];
       peer.fieldLockFloors = {};
       peer.userLocked = false;
@@ -691,6 +715,9 @@ export function truncateFromFloor(ledger, fromFloor, { mode = 'delete', resetLoc
         continue;
       }
     }
+    if (isDelete) {
+      pruneFloorBoundFieldLocks(rel, cutoff);
+    }
     if (Array.isArray(rel.openKnots)) {
       const prevLen = rel.openKnots.length;
       rel.openKnots = rel.openKnots.filter(k => {
@@ -700,6 +727,14 @@ export function truncateFromFloor(ledger, fromFloor, { mode = 'delete', resetLoc
         return true;
       });
       removedCount += prevLen - rel.openKnots.length;
+      for (const k of rel.openKnots) {
+        if (k && k.resolvedFloor !== null && k.resolvedFloor !== undefined && k.resolvedFloor >= cutoff) {
+          if (dropLocked || !k.userLocked) {
+            k.status = 'open';
+            delete k.resolvedFloor;
+          }
+        }
+      }
     }
     if (Array.isArray(rel.sharedHabits)) {
       const prevLen = rel.sharedHabits.length;
@@ -739,10 +774,15 @@ export function truncateFromFloor(ledger, fromFloor, { mode = 'delete', resetLoc
             continue;
           }
         }
-        if (!isDelete && resetLocked && ((item.updatedFloor ?? -1) >= cutoff || (sf ?? -1) >= cutoff)) {
+        if (isDelete) {
+          pruneFloorBoundFieldLocks(item, cutoff);
+        } else if (resetLocked && ((item.updatedFloor ?? -1) >= cutoff || (sf ?? -1) >= cutoff)) {
           item.lockedFields = [];
           item.fieldLockFloors = {};
           item.userLocked = false;
+        }
+        if (item.updatedFloor != null && item.updatedFloor >= cutoff) {
+          item.updatedFloor = Math.max(sf ?? -1, cutoff - 1);
         }
         kept.push(item);
       }
@@ -750,20 +790,35 @@ export function truncateFromFloor(ledger, fromFloor, { mode = 'delete', resetLoc
     }
 
     const ss = ledger.worldState.sceneState;
-    if (ss && ss.sourceFloor !== null && ss.sourceFloor !== undefined && ss.sourceFloor >= cutoff) {
-      if (dropLocked || !ss.userLocked) {
+    if (ss) {
+      if (isDelete) {
+        pruneFloorBoundFieldLocks(ss, cutoff);
+      }
+      if (ss.sourceFloor !== null && ss.sourceFloor !== undefined && ss.sourceFloor >= cutoff) {
         const defaults = { storyTime: '', location: '', presentPeers: [], atmosphere: '', ongoingActivity: '' };
-        for (const [k, defVal] of Object.entries(defaults)) {
-          if (dropLocked || !isFieldLocked(ss, k)) {
+        if (isDelete) {
+          for (const [k, defVal] of Object.entries(defaults)) {
+            if (!hasGlobalFieldLock(ss, k)) {
+              ss[k] = defVal;
+            }
+          }
+          ss.sourceFloor = null;
+        } else if (resetLocked) {
+          for (const [k, defVal] of Object.entries(defaults)) {
             ss[k] = defVal;
           }
-        }
-        if (!isDelete && resetLocked) {
           ss.lockedFields = [];
           ss.fieldLockFloors = {};
           ss.userLocked = false;
+          ss.sourceFloor = null;
+        } else if (!ss.userLocked) {
+          for (const [k, defVal] of Object.entries(defaults)) {
+            if (!isFieldLocked(ss, k)) {
+              ss[k] = defVal;
+            }
+          }
+          ss.sourceFloor = null;
         }
-        ss.sourceFloor = null;
       }
     }
   }
@@ -780,10 +835,15 @@ export function truncateFromFloor(ledger, fromFloor, { mode = 'delete', resetLoc
           continue;
         }
       }
-      if (!isDelete && resetLocked && sf !== null && sf !== undefined && sf >= cutoff) {
+      if (isDelete) {
+        pruneFloorBoundFieldLocks(row, cutoff);
+      } else if (resetLocked && ((row.updatedFloor ?? -1) >= cutoff || (sf ?? -1) >= cutoff)) {
         row.lockedFields = [];
         row.fieldLockFloors = {};
         row.userLocked = false;
+      }
+      if (row.updatedFloor != null && row.updatedFloor >= cutoff) {
+        row.updatedFloor = Math.max(sf ?? -1, cutoff - 1);
       }
       keptRows.push(row);
     }
@@ -984,13 +1044,21 @@ export function applyObserverDelta(ledger, floor, delta = {}, options = {}) {
       priority: raw.priority || 'normal',
       pinned: Boolean(raw.pinned),
       archived: Boolean(raw.archived),
+      lockedFields: Array.isArray(raw.lockedFields) ? dedupeStrings(raw.lockedFields) : [],
+      fieldLockFloors: {},
       userLocked: Boolean(raw.userLocked),
     };
 
     const existingIdx = ledger.observations.findIndex(o => o.id === id);
     if (existingIdx >= 0) {
-      if (!ledger.observations[existingIdx].userLocked) {
-        ledger.observations[existingIdx] = normalized;
+      const existing = ledger.observations[existingIdx];
+      if (!existing.userLocked) {
+        applyUnlockedFields(existing, normalized, [
+          'storyTime', 'frame', 'category', 'visibility', 'knownBy',
+          'fact', 'claims', 'verifiedQuotes', 'priority', 'pinned', 'archived',
+        ]);
+        if (existing.sourceFloor !== null) existing.sourceFloor = floorNum;
+        existing.updatedFloor = floorNum;
       }
     } else {
       ledger.observations.push(normalized);
@@ -1076,7 +1144,7 @@ export function applyObserverDelta(ledger, floor, delta = {}, options = {}) {
         const keyVal = op.primaryKeyValue !== undefined ? op.primaryKeyValue : op.row?.[pk];
         if (keyVal === undefined) continue;
         const idx = table.rows.findIndex(r => r[pk] === keyVal);
-        if (idx >= 0 && !table.rows[idx].userLocked) {
+        if (idx >= 0 && !hasAnyLock(table.rows[idx])) {
           table.rows.splice(idx, 1);
         }
       }
