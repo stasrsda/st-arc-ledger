@@ -1,0 +1,12 @@
+{
+  "display_name": "弧光账本 · ArcLedger",
+  "loading_order": 15,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "ArcLedger Team",
+  "version": "0.5.2-demo",
+  "homePage": "https://github.com/example/st-arc-ledger",
+  "generate_interceptor": "arcLedgerGenerateInterceptor"
+}

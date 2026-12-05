@@ -1,0 +1,195 @@
+/* ArcLedger SillyTavern Native Extension Styles (Desktop + Mobile Responsive) */
+#arc-ledger-topbar-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  cursor: pointer;
+  background: rgba(30, 41, 59, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  color: #e2e8f0;
+  user-select: none;
+  transition: all 0.18s ease;
+}
+#arc-ledger-topbar-badge:hover {
+  border-color: #818cf8;
+  background: rgba(49, 46, 129, 0.75);
+}
+#arc-ledger-topbar-badge .arc-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #22c55e;
+}
+#arc-ledger-topbar-badge.busy .arc-dot {
+  background: #f59e0b;
+  box-shadow: 0 0 8px #f59e0b;
+}
+#arc-ledger-topbar-badge.error .arc-dot {
+  background: #ef4444;
+}
+
+.arc-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  background: rgba(9, 13, 24, 0.72);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.arc-modal-window {
+  width: min(1060px, 96vw);
+  height: min(820px, 90vh);
+  background: #0f172a;
+  color: #e2e8f0;
+  border: 1px solid rgba(129, 140, 248, 0.35);
+  border-radius: 12px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+.arc-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 18px;
+  background: #1e293b;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+}
+.arc-modal-title {
+  font-weight: 600;
+  font-size: 15px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.arc-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 8px 16px;
+  background: #162033;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.18);
+  overflow-x: auto;
+}
+.arc-tab-btn {
+  padding: 6px 12px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 13px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.arc-tab-btn.active {
+  background: rgba(99, 102, 241, 0.22);
+  color: #c7d2fe;
+  border-color: rgba(129, 140, 248, 0.5);
+  font-weight: 600;
+}
+.arc-modal-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 16px 18px;
+}
+.arc-card {
+  background: #1e293b;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+}
+.arc-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 12px;
+}
+.arc-btn {
+  padding: 5px 11px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: #334155;
+  color: #f1f5f9;
+  font-size: 12px;
+  cursor: pointer;
+}
+.arc-btn:hover {
+  background: #475569;
+}
+.arc-btn.primary {
+  background: #4f46e5;
+  border-color: #6366f1;
+}
+.arc-btn.primary:hover {
+  background: #4338ca;
+}
+.arc-btn.danger {
+  background: rgba(185, 28, 28, 0.35);
+  border-color: rgba(239, 68, 68, 0.5);
+  color: #fca5a5;
+}
+.arc-input, .arc-select, .arc-textarea {
+  background: #0f172a;
+  color: #f8fafc;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: 6px;
+  padding: 6px 9px;
+  font-size: 13px;
+}
+.arc-textarea {
+  width: 100%;
+  min-height: 110px;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  line-height: 1.5;
+  resize: vertical;
+}
+.arc-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.arc-table th, .arc-table td {
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  padding: 7px 9px;
+  text-align: left;
+  vertical-align: top;
+}
+.arc-table th {
+  background: #162033;
+  color: #cbd5e1;
+  font-weight: 600;
+}
+.arc-tag {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: rgba(99, 102, 241, 0.2);
+  color: #c7d2fe;
+  margin-right: 4px;
+}
+.arc-tag.warn {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fde68a;
+}
+.arc-tag.ok {
+  background: rgba(34, 197, 94, 0.2);
+  color: #bbf7d0;
+}
+.arc-quote {
+  margin-top: 5px;
+  padding: 5px 9px;
+  border-left: 3px solid #6366f1;
+  background: rgba(15, 23, 42, 0.55);
+  color: #cbd5e1;
+  font-size: 12px;
+}
