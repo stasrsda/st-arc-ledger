@@ -1756,7 +1756,20 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       const ledger = controller.getActiveLedger() || createEmptyLedger();
       const compiled = controller.getLastCompiledSnapshot();
       const peersArr = Object.values(ledger.peers || {}).filter(p => p && p.status !== 'merged');
-      const openThreads = (ledger.threads || []).filter(t => t.status === 'open' || t.status === 'armed').length;
+      const normThreadStatus = rawSt => {
+        const s = String(rawSt || '').trim().toLowerCase();
+        if (s === 'open' || s === 'armed' || s === 'dormant' || s === 'resolved' || s === 'dropped') return s;
+        if (['active', 'pending', 'ongoing', 'in_progress', 'unresolved'].includes(s)) return 'open';
+        if (['ready', 'triggered', 'imminent'].includes(s)) return 'armed';
+        if (['paused', 'inactive'].includes(s)) return 'dormant';
+        if (['closed', 'done', 'completed', 'settled'].includes(s)) return 'resolved';
+        if (['cancelled', 'canceled', 'abandoned'].includes(s)) return 'dropped';
+        return 'open';
+      };
+      const openThreads = (ledger.threads || []).filter(t => {
+        const st = normThreadStatus(t.status);
+        return st === 'open' || st === 'armed';
+      }).length;
 
       backdrop.innerHTML = `
         <div class="arc-modal-window">
@@ -2198,7 +2211,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                   <input class="arc-input arc-rel-surface" data-id="${escapeHtml(r.id)}" placeholder="表面态度 (surfaceAttitude)" value="${escapeHtml(r.surfaceAttitude || '')}"/>
                   <input class="arc-input arc-rel-inner" data-id="${escapeHtml(r.id)}" placeholder="内心真实态度 (innerAttitude)" value="${escapeHtml(r.innerAttitude || '')}"/>
                 </div>
-                ${openKnots.length > 0 ? `<div class="arc-muted" style="color:#fecaca;margin-top:4px;">🔥 未解心结: ${openKnots.map(k => escapeHtml(k.desc)).join('；')}</div>` : ''}
+                ${openKnots.length > 0 ? `<div class="arc-muted" style="color:#fecaca;margin-top:4px;">🔥 未解心结: ${openKnots.map(k => escapeHtml(typeof k === 'string' ? k : (k?.desc || ''))).filter(Boolean).join('；')}</div>` : ''}
                 ${secrets.length > 0 ? `<div class="arc-muted" style="color:#ddd6fe;margin-top:4px;">🤫 隐瞒秘密: ${secrets.map(s => escapeHtml(typeof s === 'string' ? s : s.desc || '')).join('；')}</div>` : ''}
               </div>
             `;
@@ -2300,7 +2313,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                         <div class="arc-muted">里: ${escapeHtml(r.innerAttitude || '-')}</div>
                       </td>
                       <td>
-                        <div class="arc-muted">心结: ${(r.openKnots || []).map(k => escapeHtml(k.desc)).join('；') || '无'}</div>
+                        <div class="arc-muted">心结: ${(r.openKnots || []).map(k => escapeHtml(typeof k === 'string' ? k : (k?.desc || ''))).filter(Boolean).join('；') || '无'}</div>
                         <button class="arc-btn arc-rel-lock" data-id="${escapeHtml(r.id)}">${r.userLocked ? '🔓解锁' : '🔒锁定'}</button>
                       </td>
                     </tr>
@@ -2312,13 +2325,28 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         }
       } else if (activeTab === 'threads') {
         const statuses = ['open', 'armed', 'dormant', 'resolved', 'dropped'];
+        const peerNameOf = pid => (pid === 'user' ? '主角' : (ledger.peers?.[pid]?.name || pid));
+        const activeKnots = [];
+        for (const r of ledger.relations || []) {
+          for (const k of r.openKnots || []) {
+            const desc = typeof k === 'string' ? k.trim() : String(k?.desc || '').trim();
+            const st = typeof k === 'string' ? 'open' : (k?.status || 'open');
+            if (!desc || st !== 'open') continue;
+            activeKnots.push({
+              fromName: peerNameOf(r.fromId),
+              toName: peerNameOf(r.toId),
+              desc,
+              intensity: typeof k === 'object' ? (k.intensity || 'medium') : 'medium',
+            });
+          }
+        }
         body.innerHTML = `
           <div class="arc-toolbar">
             <button class="arc-btn primary" id="arc-add-thread">＋ 新增伏笔 / 心结</button>
           </div>
           <div class="arc-kanban">
             ${statuses.map(st => {
-              const items = (ledger.threads || []).filter(t => (t.status || 'open') === st);
+              const items = (ledger.threads || []).filter(t => normThreadStatus(t.status) === st);
               return `
                 <div class="arc-kanban-col">
                   <div class="arc-kanban-hdr"><span>${st.toUpperCase()}</span><span>${items.length}</span></div>
@@ -2349,6 +2377,23 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                 </div>
               `;
             }).join('')}
+          </div>
+          <div class="arc-card" style="margin-top:12px;">
+            <div class="arc-card-title"><span>🔥 角色关系未解心结汇总 (${activeKnots.length})</span></div>
+            ${activeKnots.length > 0 ? `
+              <table class="arc-table">
+                <thead><tr><th>关系方向</th><th>未解心结</th><th>张力</th></tr></thead>
+                <tbody>
+                  ${activeKnots.map(k => `
+                    <tr>
+                      <td><strong>${escapeHtml(k.fromName)} ➔ ${escapeHtml(k.toName)}</strong></td>
+                      <td>${escapeHtml(k.desc)}</td>
+                      <td><span class="arc-tag ${k.intensity === 'high' ? 'warn' : 'muted'}">${escapeHtml(k.intensity)}</span></td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            ` : '<div class="arc-muted">当前暂无未解心结。</div>'}
           </div>
         `;
       } else if (activeTab === 'world') {

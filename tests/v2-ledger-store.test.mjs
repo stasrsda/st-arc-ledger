@@ -599,5 +599,31 @@ test('getEligibleArchiveFloor & syncWaterlineWithChat respect skipLatestFloor op
   assert.deepEqual(withoutSkip.pendingFloors, [0, 1, 2]);
 });
 
+test('applyObserverDelta normalizes thread status aliases (active -> open) and plain-string openKnots', () => {
+  const ledger = createEmptyLedger({ ledgerId: 'lg_norm_tk', boundChatId: 'c_norm_tk' });
+  applyObserverDelta(ledger, 2, {
+    threads: [
+      { id: 'th_act', title: '八月十五保婚之约', status: 'active' },
+      { id: 'th_done', title: '旧债已清', status: 'completed' },
+    ],
+    relations: [
+      {
+        fromId: 'peer_su',
+        toId: 'user',
+        label: '母子',
+        openKnots: ['药库倒塌欠银', '周氏上门逼退婚约'],
+      },
+    ],
+  }, { floorFingerprint: computeFingerprint('floor 2') });
+
+  assert.equal(ledger.threads.find(t => t.id === 'th_act').status, 'open');
+  assert.equal(ledger.threads.find(t => t.id === 'th_done').status, 'resolved');
+  const rel = ledger.relations.find(r => r.fromId === 'peer_su' && r.toId === 'user');
+  assert.equal(rel.openKnots.length, 2);
+  assert.equal(rel.openKnots[0].desc, '药库倒塌欠银');
+  assert.equal(rel.openKnots[0].status, 'open');
+});
+
+
 
 

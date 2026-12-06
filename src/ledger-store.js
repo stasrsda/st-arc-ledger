@@ -153,11 +153,37 @@ function isFingerprintChanged(fp, cleanText) {
   return false;
 }
 
+function normalizeThreadStatus(rawStatus) {
+  const s = String(rawStatus || '').trim().toLowerCase();
+  if (!s) return 'open';
+  if (s === 'open' || s === 'armed' || s === 'dormant' || s === 'resolved' || s === 'dropped') return s;
+  if (['active', 'pending', 'ongoing', 'in_progress', 'unresolved'].includes(s)) return 'open';
+  if (['ready', 'triggered', 'imminent'].includes(s)) return 'armed';
+  if (['paused', 'inactive'].includes(s)) return 'dormant';
+  if (['closed', 'done', 'completed', 'settled'].includes(s)) return 'resolved';
+  if (['cancelled', 'canceled', 'abandoned'].includes(s)) return 'dropped';
+  return 'open';
+}
+
 function normalizeKnots(rawKnots, floorNum) {
   if (!Array.isArray(rawKnots)) return [];
-  return rawKnots
-    .filter(k => k && typeof k === 'object')
-    .map(k => ({
+  const out = [];
+  for (const k of rawKnots) {
+    if (typeof k === 'string') {
+      const desc = k.trim();
+      if (!desc) continue;
+      out.push({
+        id: generateShortUid('knot'),
+        desc,
+        intensity: 'medium',
+        sinceFloor: floorNum,
+        status: 'open',
+        userLocked: false,
+      });
+      continue;
+    }
+    if (!k || typeof k !== 'object') continue;
+    out.push({
       id: k.id || generateShortUid('knot'),
       desc: k.desc ?? '',
       intensity: k.intensity || 'medium',
@@ -165,7 +191,9 @@ function normalizeKnots(rawKnots, floorNum) {
       status: k.status || 'open',
       ...(k.resolvedFloor !== undefined ? { resolvedFloor: k.resolvedFloor } : {}),
       userLocked: Boolean(k.userLocked),
-    }));
+    });
+  }
+  return out;
 }
 
 function normalizeHabits(rawHabits, floorNum) {
@@ -211,10 +239,13 @@ function mergeKnotsWithInertia(existingKnots, incomingKnots, floorNum) {
   if (!Array.isArray(existingKnots)) existingKnots = [];
   if (!Array.isArray(incomingKnots) || incomingKnots.length === 0) return existingKnots;
 
-  for (const raw of incomingKnots) {
+  for (const item of incomingKnots) {
+    const raw = typeof item === 'string'
+      ? (item.trim() ? { desc: item.trim(), status: 'open', intensity: 'medium' } : null)
+      : item;
     if (!raw || typeof raw !== 'object') continue;
     const existing = existingKnots.find(
-      k => (raw.id && k.id === raw.id) || (!raw.id && raw.desc && k.desc === raw.desc),
+      k => k && typeof k === 'object' && ((raw.id && k.id === raw.id) || (!raw.id && raw.desc && k.desc === raw.desc)),
     );
     if (existing) {
       if (existing.userLocked === true) continue;
@@ -350,7 +381,7 @@ function upsertThreadInternal(ledger, rawThread, floorNum) {
       involvedPeers: redirectPeerIdList(ledger, rawThread.involvedPeers),
       knownBy: redirectPeerIdList(ledger, rawThread.knownBy || ['user']),
       triggerCues: dedupeStrings(rawThread.triggerCues),
-      status: rawThread.status || 'open',
+      status: normalizeThreadStatus(rawThread.status),
       createdFloor: rawThread.createdFloor !== undefined ? rawThread.createdFloor : floorNum,
       sourceFloor: rawThread.sourceFloor !== undefined ? rawThread.sourceFloor : floorNum,
       updatedFloor: rawThread.updatedFloor !== undefined ? rawThread.updatedFloor : floorNum,
@@ -364,7 +395,11 @@ function upsertThreadInternal(ledger, rawThread, floorNum) {
 
   if (existing.userLocked === true) return;
 
-  applyUnlockedFields(existing, rawThread, ['type', 'title', 'detail', 'status']);
+  const normalizedPatch = {
+    ...rawThread,
+    ...(rawThread.status !== undefined ? { status: normalizeThreadStatus(rawThread.status) } : {}),
+  };
+  applyUnlockedFields(existing, normalizedPatch, ['type', 'title', 'detail', 'status']);
   if (!isFieldLocked(existing, 'involvedPeers') && Array.isArray(rawThread.involvedPeers)) {
     existing.involvedPeers = redirectPeerIdList(ledger, [...(existing.involvedPeers || []), ...rawThread.involvedPeers]);
   }
