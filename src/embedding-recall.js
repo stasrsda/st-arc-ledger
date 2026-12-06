@@ -82,8 +82,18 @@ function cosineSimilarity(a, b) {
   return dot / (Math.sqrt(normA) * Math.sqrt(normB));
 }
 
+function resolveEmbeddingProvider(cfg) {
+  if (cfg.provider === 'openai') return 'openai';
+  if (cfg.provider === 'gemini') return 'gemini';
+  const rawBase = String(cfg.baseUrl || '').trim();
+  if (rawBase && !/generativelanguage\.googleapis\.com/i.test(rawBase)) {
+    return 'openai';
+  }
+  return 'gemini';
+}
+
 function buildEmbeddingRequest(cfg, texts) {
-  const provider = cfg.provider === 'openai' ? 'openai' : 'gemini';
+  const provider = resolveEmbeddingProvider(cfg);
   const apiKey = String(cfg.apiKey || '').trim();
   const dimensions = Number.isFinite(Number(cfg.dimensions)) && Number(cfg.dimensions) > 0
     ? Math.floor(Number(cfg.dimensions))
