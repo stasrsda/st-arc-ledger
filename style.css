@@ -1,40 +1,67 @@
 /* ArcLedger v2 SillyTavern Native Extension Styles (Desktop + Mobile Responsive) */
 
 #arc-ledger-topbar-badge {
-  display: inline-flex;
+  position: fixed !important;
+  z-index: 19999 !important;
+  width: 48px !important;
+  height: 48px !important;
+  border-radius: 50% !important;
+  display: flex !important;
   align-items: center;
-  gap: 6px;
-  padding: 3px 10px;
-  border-radius: 999px;
-  font-size: 12px;
-  cursor: pointer;
-  background: rgba(30, 41, 59, 0.88);
-  border: 1px solid rgba(148, 163, 184, 0.35);
-  color: #e2e8f0;
+  justify-content: center;
+  cursor: grab;
+  touch-action: none;
+  background: radial-gradient(circle at 30% 30%, rgba(99, 102, 241, 0.95), rgba(30, 41, 59, 0.96));
+  border: 1.5px solid rgba(165, 180, 252, 0.65);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45), 0 0 14px rgba(99, 102, 241, 0.35);
+  color: #f8fafc;
+  font-weight: 700;
+  font-size: 15px;
   user-select: none;
-  transition: all 0.18s ease;
+  -webkit-user-select: none;
+  transition: box-shadow 0.18s ease, border-color 0.18s ease, transform 0.15s ease;
 }
 #arc-ledger-topbar-badge:hover {
-  border-color: #818cf8;
-  background: rgba(49, 46, 129, 0.78);
+  border-color: #c7d2fe;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55), 0 0 18px rgba(129, 140, 248, 0.65);
+  transform: scale(1.06);
+}
+#arc-ledger-topbar-badge.dragging {
+  cursor: grabbing;
+  transform: scale(1.08);
+  transition: none;
+}
+#arc-ledger-topbar-badge .arc-orb-label {
+  line-height: 1;
+  pointer-events: none;
+  letter-spacing: 0;
+}
+#arc-ledger-topbar-badge .arc-badge-text {
+  display: none;
 }
 #arc-ledger-topbar-badge .arc-dot {
-  width: 8px;
-  height: 8px;
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 11px;
+  height: 11px;
   border-radius: 50%;
   background: #22c55e;
-  flex-shrink: 0;
+  border: 2px solid #0f172a;
+  box-shadow: 0 0 6px rgba(34, 197, 94, 0.8);
+  pointer-events: none;
 }
 #arc-ledger-topbar-badge.busy .arc-dot {
   background: #f59e0b;
-  box-shadow: 0 0 8px #f59e0b;
+  box-shadow: 0 0 10px #f59e0b;
 }
 #arc-ledger-topbar-badge.error .arc-dot {
   background: #ef4444;
-  box-shadow: 0 0 8px #ef4444;
+  box-shadow: 0 0 10px #ef4444;
 }
 #arc-ledger-topbar-badge.sleeping .arc-dot {
   background: #94a3b8;
+  box-shadow: none;
 }
 
 #arc-ledger-modal.arc-modal-backdrop,

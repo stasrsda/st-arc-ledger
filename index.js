@@ -1454,10 +1454,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   function updateTopbarBadge(status) {
     const el = document.getElementById('arc-ledger-topbar-badge');
     if (!el) return;
-    el.className = status.sleeping ? 'sleeping' : (status.state === 'busy' ? 'busy' : (status.state === 'error' ? 'error' : ''));
+    const isDragging = el.classList.contains('dragging');
+    el.className = [
+      status.sleeping ? 'sleeping' : (status.state === 'busy' ? 'busy' : (status.state === 'error' ? 'error' : '')),
+      isDragging ? 'dragging' : '',
+    ].filter(Boolean).join(' ');
+    const fullLabel = `弧光账本 v2 · ${status.label || '就绪'}`;
+    el.title = `${fullLabel}（单击打开工作台，拖动可移动位置）`;
     const textSpan = el.querySelector('.arc-badge-text');
     if (textSpan) {
-      textSpan.textContent = `弧光账本 v2 · ${status.label || '就绪'}`;
+      textSpan.textContent = fullLabel;
     }
   }
 
@@ -2792,19 +2798,108 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
   function mountTopbarBadge() {
     if (document.getElementById('arc-ledger-topbar-badge')) return;
+    const POS_KEY = 'arc_ledger_v2_fab_pos';
+    const ORB_SIZE = 48;
+    const MARGIN = 8;
+
     const badge = document.createElement('div');
     badge.id = 'arc-ledger-topbar-badge';
-    badge.title = '打开弧光账本 v2 6页签工作台';
-    badge.innerHTML = `<span class="arc-dot"></span><span class="arc-badge-text">弧光账本 v2 · 就绪</span>`;
-    badge.addEventListener('click', () => {
-      void openWorkbenchModal();
+    badge.title = '弧光账本 v2 · 就绪（单击打开工作台，拖动可移动位置）';
+    badge.innerHTML = `<span class="arc-orb-label">弧</span><span class="arc-dot"></span><span class="arc-badge-text">弧光账本 v2 · 就绪</span>`;
+
+    const clampPos = (left, top) => {
+      const maxL = Math.max(MARGIN, window.innerWidth - ORB_SIZE - MARGIN);
+      const maxT = Math.max(MARGIN, window.innerHeight - ORB_SIZE - MARGIN);
+      return {
+        left: Math.min(maxL, Math.max(MARGIN, Math.round(left))),
+        top: Math.min(maxT, Math.max(MARGIN, Math.round(top))),
+      };
+    };
+
+    let initLeft = window.innerWidth - ORB_SIZE - 18;
+    let initTop = Math.max(80, window.innerHeight - ORB_SIZE - 110);
+    try {
+      const saved = JSON.parse(localStorage.getItem(POS_KEY) || 'null');
+      if (saved && Number.isFinite(saved.left) && Number.isFinite(saved.top)) {
+        initLeft = saved.left;
+        initTop = saved.top;
+      }
+    } catch {
+      // ignore storage errors
+    }
+
+    const applyPos = (left, top) => {
+      const clamped = clampPos(left, top);
+      badge.style.left = `${clamped.left}px`;
+      badge.style.top = `${clamped.top}px`;
+      return clamped;
+    };
+    applyPos(initLeft, initTop);
+
+    let dragging = false;
+    let moved = false;
+    let pointerId = null;
+    let startX = 0;
+    let startY = 0;
+    let origLeft = 0;
+    let origTop = 0;
+
+    badge.addEventListener('pointerdown', e => {
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      dragging = true;
+      moved = false;
+      pointerId = e.pointerId;
+      startX = e.clientX;
+      startY = e.clientY;
+      const rect = badge.getBoundingClientRect();
+      origLeft = rect.left;
+      origTop = rect.top;
+      badge.classList.add('dragging');
+      badge.setPointerCapture?.(pointerId);
+      e.preventDefault();
     });
 
-    const host =
-      document.getElementById('top-settings-holder') ||
-      document.getElementById('extensionsMenu') ||
-      document.body;
-    host.appendChild(badge);
+    badge.addEventListener('pointermove', e => {
+      if (!dragging || e.pointerId !== pointerId) return;
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      if (!moved && Math.hypot(dx, dy) > 5) moved = true;
+      if (moved) {
+        applyPos(origLeft + dx, origTop + dy);
+      }
+    });
+
+    const finishPointer = e => {
+      if (!dragging || e.pointerId !== pointerId) return;
+      dragging = false;
+      badge.classList.remove('dragging');
+      try {
+        badge.releasePointerCapture?.(pointerId);
+      } catch {
+        // ignore
+      }
+      pointerId = null;
+      if (moved) {
+        const rect = badge.getBoundingClientRect();
+        const saved = applyPos(rect.left, rect.top);
+        try {
+          localStorage.setItem(POS_KEY, JSON.stringify(saved));
+        } catch {
+          // ignore
+        }
+      } else {
+        void openWorkbenchModal();
+      }
+    };
+
+    badge.addEventListener('pointerup', finishPointer);
+    badge.addEventListener('pointercancel', finishPointer);
+    window.addEventListener('resize', () => {
+      const rect = badge.getBoundingClientRect();
+      applyPos(rect.left, rect.top);
+    });
+
+    document.body.appendChild(badge);
   }
 
   function bindHostEvents() {
