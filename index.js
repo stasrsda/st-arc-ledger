@@ -1725,6 +1725,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     let graphSelectedPeerId = 'user';
     let graphSearchQuery = '';
     let graphFactionFilter = 'ALL';
+    let graphHideTransient = false;
     let graphZoom = 1;
     let graphPanX = 0;
     let graphPanY = 0;
@@ -2272,6 +2273,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             <button class="arc-btn ${peersViewMode === 'list' ? 'primary' : ''}" id="arc-peers-mode-list">📋 列表表格视图</button>
             ${peersViewMode === 'graph' ? `
               <input class="arc-input" id="arc-graph-search" style="flex:1;min-width:180px;" placeholder="输入人名、别名、阵营、身份搜索..." value="${escapeHtml(graphSearchQuery)}"/>
+              <label style="display:flex;align-items:center;gap:4px;font-size:12px;white-space:nowrap;"><input type="checkbox" id="arc-graph-hide-transient" ${graphHideTransient ? 'checked' : ''}/> 仅看核心与常驻</label>
               <button class="arc-btn primary" id="arc-graph-infer-rels">✨ AI 补全关系连线</button>
               <button class="arc-btn" id="arc-graph-center-user">🎯 回到主角</button>
               <button class="arc-btn" id="arc-graph-reset-zoom">🔄 重置缩放</button>
@@ -2285,6 +2287,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             selectedPeerId: graphSelectedPeerId,
             searchQuery: graphSearchQuery,
             activeFactionFilter: graphFactionFilter,
+            hideTransientAndDormant: graphHideTransient,
           });
           graphSelectedPeerId = graph.centerId;
 
@@ -3058,6 +3061,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       });
       backdrop.querySelector('#arc-peers-mode-list')?.addEventListener('click', () => {
         peersViewMode = 'list';
+        render();
+      });
+      backdrop.querySelector('#arc-graph-hide-transient')?.addEventListener('change', e => {
+        graphHideTransient = Boolean(e.target.checked);
         render();
       });
       backdrop.querySelector('#arc-graph-search')?.addEventListener('input', e => {

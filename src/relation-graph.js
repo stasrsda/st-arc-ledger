@@ -50,6 +50,7 @@ export function buildRelationGraphView({
   selectedPeerId = 'user',
   searchQuery = '',
   activeFactionFilter = 'ALL',
+  hideTransientAndDormant = false,
   width = 860,
   height = 460,
 } = {}) {
@@ -88,6 +89,13 @@ export function buildRelationGraphView({
 
   for (const p of Object.values(peersObj)) {
     if (!p || !p.id || p.status === 'merged') continue;
+    if (
+      hideTransientAndDormant &&
+      p.id !== selectedPeerId &&
+      (p.tier === 'transient' || p.status === 'dormant' || p.status === 'deceased')
+    ) {
+      continue;
+    }
     const fid = Array.isArray(p.factionIds) && p.factionIds[0] ? p.factionIds[0] : null;
     const groupKey = fid ? `fac:${fid}` : `tier:${p.tier || 'recurring'}`;
     const tierNames = { core: '核心人物', recurring: '常驻人物', transient: '初登场人物' };
@@ -106,8 +114,9 @@ export function buildRelationGraphView({
     });
   }
 
-  // Ensure endpoints referenced in relations exist as lightweight nodes
+  // Ensure endpoints referenced in relations exist as lightweight nodes (unless hidden by tier filter)
   for (const r of relations) {
+    if (hideTransientAndDormant) continue;
     for (const pid of [r.fromId, r.toId]) {
       if (pid && !nodeMap.has(pid)) {
         const grp = assignGroup('tier:transient', '初登场人物');
