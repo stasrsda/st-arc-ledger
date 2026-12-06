@@ -538,7 +538,7 @@ export async function callSecondaryLLM({
   returnRawChoice = false,
 }) {
   const maxRetries = apiConfig.maxRetries ?? 2;
-  const defaultTimeout = (role === 'observer' || role === 'schema_bootstrap' || role === 'epoch_compactor') ? 180000 : 90000;
+  const defaultTimeout = (role === 'observer' || role === 'schema_bootstrap' || role === 'epoch_compactor') ? 600000 : 120000;
   const timeoutMs = apiConfig.timeoutMs ?? defaultTimeout;
   const backoffBaseMs = apiConfig.backoffBaseMs ?? 400;
   let lastError = null;
