@@ -262,7 +262,7 @@ export const DEFAULT_SCHEMA_BOOTSTRAP_PROMPT = `你是 ArcLedger v2 角色扮演
 2. 严禁重复追踪已在 skippedMvuFields 中列出的 MVU 变量字段！若某数值已由 MVU 管理，不要再为它建表或建列。
 3. 每张表必须拥有唯一 ASCII 标识 tableId（严格匹配 /^tbl_[a-zA-Z0-9_-]+$/）、非空 columns[]，以及存在于 columns[].key 中的 primaryKey。
 4. 凡是以角色为主体的自定义表，第一列主键必须统一使用 key="peer_id"（label="人物标识"，严格映射到 knownPeers 中的 id，主角用 "user"），第二列使用 key="name"（label="姓名"），以便与人物关系网及 Observer 填表精确联动。
-5. 若用户要求为新建自定义表补齐初始数据行，请务必在对应表对象的 initialRows[]（或 initialSeeds.tableRows[tableId]）中按 columns[].key 填入从角色卡/世界书提炼的初始行。
+5. 若用户要求为新建自定义表补齐初始数据行，请务必在对应表对象的 initialRows[]（或 initialSeeds.tableRows[tableId]）中按 columns[].key 填入从角色卡/世界书提炼的初始行；外貌、体态、衣着、配饰、经历等描写类字段应完整保留原文具体特征与细节，不要过度压缩成笼统短句。
 6. 可按需在 disableBuiltins 中列出本卡不需要的内置模块（如 "items" / "factions" / "locations"）。
 7. 可按需在 initialSeeds 中完整提供角色卡与世界书明确已存在的初始 peers、locations、factions 以及已知人物之间的有向关系边 relations（含 user↔NPC 与 NPC↔NPC），确保 JSON 完整闭合。`;
 
@@ -289,7 +289,8 @@ export const DEFAULT_TABLE_SEED_PROMPT = `你是 ArcLedger v2 的「自定义表
 规则：
 1. 每行必须严格使用 schema.columns[].key 作为字段名，且必须包含主键 schema.primaryKey。
 2. 忠实从世界书与角色卡提取已有信息；世界书未写明的字段（如未知生辰/年龄）填「未明」或「初始状态」，严禁凭空编造。
-3. 输出格式：{ "rows": [ { "<colKey>": "值", ... } ] }。`;
+3. 细节保真原则：对于外貌、体态、五官、发型、衣着、配饰、胎记/特征、生平、演化记录等描写类列，必须尽可能完整保留世界书/角色卡中的全部具体细节、尺寸、饰物、衣色与特征描写（允许并鼓励写入数百字的多句长文本，严禁过度缩写成十几字的笼统概括）。
+4. 输出格式：{ "rows": [ { "<colKey>": "值", ... } ] }。`;
 
 export async function proposeCardSchemas({
   characterCard,

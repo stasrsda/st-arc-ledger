@@ -2749,6 +2749,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                   <button class="arc-btn danger arc-tbl-del" data-tid="${escapeHtml(tid)}">删除表</button>
                 </div>
               </div>
+              <div style="overflow-x:auto;">
               <table class="arc-table">
                 <thead>
                   <tr>
@@ -2761,15 +2762,27 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                     const pkVal = String(row?.[pk] ?? '');
                     return `
                     <tr>
-                      ${cols.map(c => `
-                        <td><input class="arc-input arc-tbl-cell" data-tid="${escapeHtml(tid)}" data-pk="${escapeHtml(pkVal)}" data-col="${escapeHtml(c.key)}" style="width:100%" value="${escapeHtml(row?.[c.key] ?? '')}"/></td>
-                      `).join('')}
-                      <td><button class="arc-btn arc-tbl-row-lock" data-tid="${escapeHtml(tid)}" data-pk="${escapeHtml(pkVal)}">${row.userLocked ? '🔓' : '🔒'}</button></td>
+                      ${cols.map(c => {
+                        const rawVal = row?.[c.key] ?? '';
+                        const strVal = Array.isArray(rawVal) ? rawVal.join('、') : String(rawVal);
+                        const isLongCol = c.key !== pk && (
+                          strVal.length > 24 ||
+                          strVal.includes('\n') ||
+                          /外貌|体态|特征|描写|衣着|变化|记录|详情|备注|经历|detail|desc|appearance|note|record|history/i.test(`${c.key} ${c.label || ''}`)
+                        );
+                        if (isLongCol) {
+                          const estRows = Math.min(10, Math.max(2, Math.ceil(strVal.length / 26)));
+                          return `<td style="min-width:240px;vertical-align:top;"><textarea class="arc-input arc-tbl-cell" data-tid="${escapeHtml(tid)}" data-pk="${escapeHtml(pkVal)}" data-col="${escapeHtml(c.key)}" rows="${estRows}" style="width:100%;min-height:48px;line-height:1.45;resize:vertical;white-space:pre-wrap;">${escapeHtml(strVal)}</textarea></td>`;
+                        }
+                        return `<td style="vertical-align:top;"><input class="arc-input arc-tbl-cell" data-tid="${escapeHtml(tid)}" data-pk="${escapeHtml(pkVal)}" data-col="${escapeHtml(c.key)}" style="width:100%;min-width:72px;" value="${escapeHtml(strVal)}"/></td>`;
+                      }).join('')}
+                      <td style="vertical-align:top;"><button class="arc-btn arc-tbl-row-lock" data-tid="${escapeHtml(tid)}" data-pk="${escapeHtml(pkVal)}">${row.userLocked ? '🔓' : '🔒'}</button></td>
                     </tr>
                   `;
                   }).join('') || `<tr><td colspan="${cols.length + 1}" class="arc-muted" style="text-align:center;">暂无数据行</td></tr>`}
                 </tbody>
               </table>
+              </div>
             </div>
           `;
           }).join('') || '<div class="arc-card arc-muted">暂无自定义扩展表，可使用上方 AI 读卡建表向导或新建空白表。</div>'}
