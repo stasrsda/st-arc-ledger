@@ -577,6 +577,7 @@ function formatSubagentBriefingItems(subagentBriefing) {
   const rawItems = Array.isArray(subagentBriefing?.items) ? subagentBriefing.items : [];
   const lines = [];
   for (const item of rawItems) {
+    if (lines.length >= MODE2_BRIEFING_CAP) break;
     if (!item) continue;
     if (typeof item === 'string') {
       const trimmed = item.trim();
@@ -590,7 +591,6 @@ function formatSubagentBriefingItems(subagentBriefing) {
     if (!mainText && !item.epistemicWarning) continue;
     const warning = item.epistemicWarning ? ` (${String(item.epistemicWarning).trim()})` : '';
     lines.push(`- ${mainText}${warning}`);
-    if (lines.length >= MODE2_BRIEFING_CAP) break;
   }
   return lines;
 }

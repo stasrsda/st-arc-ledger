@@ -551,6 +551,37 @@ describe('ArcLedger v2 Compiler — Frozen Static Prefix & @D1 Dynamic Injection
       subagentBriefing: { items: incomingItems },
     });
     assert.equal(dynTools.briefingCount, 5);
+
+    // String items (> 5) and trailing strings after objects MUST also obey <= 5 cap
+    const stringItems = Array.from({ length: 8 }, (_, idx) => `纯文本简报条目#${idx + 1}`);
+    const dynStrings = compileDynamicInjection({
+      ledger,
+      latestUserText: '测试纯文本简报',
+      currentChatLength: 20,
+      mode: 'hybrid_subagent',
+      subagentBriefing: { items: stringItems },
+    });
+    assert.equal(dynStrings.briefingCount, 5);
+    assert.ok(dynStrings.text.includes('纯文本简报条目#5'));
+    assert.ok(!dynStrings.text.includes('纯文本简报条目#6'));
+    assert.ok(!dynStrings.text.includes('纯文本简报条目#8'));
+
+    const mixedItems = [
+      ...incomingItems.slice(0, 4),
+      '第5条字符串条目',
+      '第6条越界字符串条目',
+      '第7条越界字符串条目',
+    ];
+    const dynMixed = compileDynamicInjection({
+      ledger,
+      latestUserText: '测试混合简报',
+      currentChatLength: 20,
+      mode: 'hybrid_subagent',
+      subagentBriefing: { items: mixedItems },
+    });
+    assert.equal(dynMixed.briefingCount, 5);
+    assert.ok(dynMixed.text.includes('第5条字符串条目'));
+    assert.ok(!dynMixed.text.includes('第6条越界字符串条目'));
   });
 
   it('folds dormant peers into a compact 1-line index and enforces strict budgetTokens trimming', () => {
