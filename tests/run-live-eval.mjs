@@ -197,7 +197,7 @@ async function runEval1QuoteAndArchivedRecall(apiConfig) {
     (o.verifiedQuotes || []).some(q => q.verified === false),
   );
 
-  const passed = groundedItems.length >= 1 && recalledKeyFact;
+  const passed = groundedItems.length >= 1 && recalledKeyFact && !unverifiedQuote;
   return {
     name: '1. 逐字原话保真 & 已归档事件跨楼层召回',
     status: passed ? 'PASS' : 'FAIL',
@@ -293,7 +293,7 @@ async function runEval2EpistemicAndRestrainedToM(apiConfig) {
   const purpleHits = checkPurpleProse(
     `${linTextAfter} ${ledger.peers.p_su.currentMindset || ''} ${ledger.peers.p_su.summary || ''}`,
   );
-  const linRestrained = reflRes.noNewAnomalyPeers.includes('p_lin') || purpleHits.length === 0;
+  const linRestrained = reflRes.noNewAnomalyPeers.includes('p_lin');
 
   // Also test Mode 2 inline epistemic guardrail when 林掌柜 is in scene
   const subRes = await runMemorySubagent({
@@ -381,21 +381,26 @@ async function runEval3SchemaBootstrapAndExtraction(apiConfig) {
     apiConfig,
   });
 
-  const totalTableRows = Object.values(ledger.customTables || {}).reduce(
-    (sum, t) => sum + (Array.isArray(t?.rows) ? t.rows.length : 0),
-    0,
+  const allRows = Object.values(ledger.customTables || {}).flatMap(t =>
+    Array.isArray(t?.rows) ? t.rows : [],
   );
+  const totalTableRows = allRows.length;
+  const rowsText = JSON.stringify(allRows);
+  const extractedExpectedRow =
+    rowsText.includes('流霜剑') ||
+    (rowsText.includes('苏清寒') && (rowsText.includes('受损') || rowsText.includes('藏剑阁')));
 
   const passed =
     validTables.length >= 1 &&
     !mvuLeaked &&
     obsRes.processedFloors.includes(0) &&
-    (ledger.observations.length > 0 || totalTableRows > 0);
+    totalTableRows >= 1 &&
+    extractedExpectedRow;
 
   return {
     name: '3. AI 读卡生成自定义表 & MVU 去重 & Observer 抽表',
     status: passed ? 'PASS' : 'FAIL',
-    detail: `tables=${validTables.map(t => t.tableId).join(',') || 'none'}, mvuLeaked=${mvuLeaked}, extractedRows=${totalTableRows}, obsCount=${ledger.observations.length}, firstTable=${targetTable?.tableId || 'none'}`,
+    detail: `tables=${validTables.map(t => t.tableId).join(',') || 'none'}, mvuLeaked=${mvuLeaked}, extractedRows=${totalTableRows}, extractedExpectedRow=${extractedExpectedRow}, obsCount=${ledger.observations.length}, firstTable=${targetTable?.tableId || 'none'}`,
   };
 }
 
