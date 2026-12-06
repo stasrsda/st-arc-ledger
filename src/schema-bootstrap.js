@@ -63,7 +63,7 @@ function flattenLeafKeys(obj, prefix = '', out = []) {
   return dedupeStrings(out);
 }
 
-function buildWorldbookDigest(worldInfoEntries, maxChars = MAX_WORLDBOOK_DIGEST_CHARS) {
+function buildWorldbookDigest(worldInfoEntries, maxChars = MAX_WORLDBOOK_DIGEST_CHARS, { priorityTerms = [] } = {}) {
   if (typeof worldInfoEntries === 'string') {
     return worldInfoEntries.trim().slice(0, maxChars);
   }
@@ -71,19 +71,23 @@ function buildWorldbookDigest(worldInfoEntries, maxChars = MAX_WORLDBOOK_DIGEST_
     return '';
   }
 
-  const parts = [];
-  let totalLen = 0;
-  const separator = '\n---\n';
+  const terms = Array.isArray(priorityTerms)
+    ? priorityTerms.map(t => String(t || '').trim().toLowerCase()).filter(t => t.length >= 2)
+    : [];
 
-  for (const entry of worldInfoEntries) {
+  const scored = [];
+  for (let idx = 0; idx < worldInfoEntries.length; idx++) {
+    const entry = worldInfoEntries[idx];
     if (!entry) continue;
     if (typeof entry === 'object' && (entry.disable === true || entry.enabled === false)) {
       continue;
     }
 
     let formatted = '';
+    let titleAndKeysLower = '';
     if (typeof entry === 'string') {
       formatted = entry.trim();
+      titleAndKeysLower = formatted.slice(0, 120).toLowerCase();
     } else if (typeof entry === 'object') {
       const rawKeys = Array.isArray(entry.key)
         ? entry.key
@@ -93,11 +97,27 @@ function buildWorldbookDigest(worldInfoEntries, maxChars = MAX_WORLDBOOK_DIGEST_
       const keyTag = cleanKeys.length > 0 ? ` (keys/aliases: ${cleanKeys.join(', ')})` : '';
       const body = String(entry.content || entry.entry || '').trim();
       if (!title && !body) continue;
+      if (/\[mvu_update\]|<script\b/i.test(title) || (/JSONPatch/i.test(body) && /UpdateVariable/i.test(body))) {
+        continue;
+      }
       formatted = title ? `[${title}]${keyTag} ${body}` : body;
+      titleAndKeysLower = `${title} ${cleanKeys.join(' ')}`.toLowerCase();
     }
 
     if (!formatted) continue;
+    const isPriority = terms.length > 0 && terms.some(t => titleAndKeysLower.includes(t));
+    scored.push({ formatted, isPriority, idx });
+  }
 
+  if (terms.length > 0) {
+    scored.sort((a, b) => (b.isPriority ? 1 : 0) - (a.isPriority ? 1 : 0) || a.idx - b.idx);
+  }
+
+  const parts = [];
+  let totalLen = 0;
+  const separator = '\n---\n';
+
+  for (const { formatted } of scored) {
     const neededSep = parts.length > 0 ? separator.length : 0;
     const remaining = maxChars - totalLen - neededSep;
     if (remaining <= 0) break;
@@ -278,6 +298,7 @@ export async function proposeCardSchemas({
   existingPeers = null,
   existingTables = [],
   userRequest = '',
+  maxWorldbookChars = MAX_WORLDBOOK_DIGEST_CHARS,
   customSystemPrompt = '',
   apiConfig,
   signal,
@@ -293,14 +314,15 @@ export async function proposeCardSchemas({
     ...(Array.isArray(resolvedMvu?.trackedKeys) ? resolvedMvu.trackedKeys : []),
   ]);
 
-  const worldbookDigest = buildWorldbookDigest(worldInfoEntries, MAX_WORLDBOOK_DIGEST_CHARS);
-  const cardDigest = buildCharacterCardDigest(characterCard);
-  const cleanUserRequest = String(userRequest || '').trim();
   const knownPeersList = existingPeers && typeof existingPeers === 'object'
     ? Object.values(existingPeers)
         .filter(p => p && p.status !== 'merged')
         .map(p => ({ id: p.id, name: p.name, aliases: p.aliases || [] }))
     : [];
+  const priorityTerms = knownPeersList.flatMap(p => [p.name, ...(p.aliases || [])]);
+  const worldbookDigest = buildWorldbookDigest(worldInfoEntries, maxWorldbookChars, { priorityTerms });
+  const cardDigest = buildCharacterCardDigest(characterCard);
+  const cleanUserRequest = String(userRequest || '').trim();
   const existingTableNames = Array.isArray(existingTables)
     ? existingTables.filter(Boolean).map(t => ({ tableId: t.tableId, name: t.name, primaryKey: t.primaryKey }))
     : [];
@@ -774,7 +796,8 @@ export async function inferPeerRelations({
     .map(p => ({ id: p.id, name: p.name, tier: p.tier, summary: p.summary || '', factionIds: p.factionIds || [] }));
   if (peers.length === 0) return { relations: [] };
 
-  const worldbookDigest = buildWorldbookDigest(worldInfoEntries, MAX_WORLDBOOK_DIGEST_CHARS);
+  const priorityTerms = peers.flatMap(p => [p.name]);
+  const worldbookDigest = buildWorldbookDigest(worldInfoEntries, 120000, { priorityTerms });
   const cardDigest = buildCharacterCardDigest(characterCard);
   const recentObs = (ledger?.observations || []).slice(-30).map(o => `[F${o.sourceFloor}] ${o.fact}`);
   const mvuRelHint = ledger?.mvuMirror?.statData?.人际网络 ?? ledger?.mvuMirror?.statData?.relations ?? null;
@@ -861,7 +884,8 @@ export async function seedCustomTableRows({
   const peers = Object.values(ledger?.peers || {})
     .filter(p => p && p.status !== 'merged')
     .map(p => ({ id: p.id, name: p.name, aliases: p.aliases || [], tier: p.tier, summary: p.summary || '' }));
-  const worldbookDigest = buildWorldbookDigest(worldInfoEntries, MAX_WORLDBOOK_DIGEST_CHARS);
+  const priorityTerms = peers.flatMap(p => [p.name, ...(p.aliases || [])]);
+  const worldbookDigest = buildWorldbookDigest(worldInfoEntries, 120000, { priorityTerms });
   const cardDigest = buildCharacterCardDigest(characterCard);
 
   const systemPrompt = String(customSystemPrompt || '').trim() || DEFAULT_TABLE_SEED_PROMPT;

@@ -1438,6 +1438,7 @@ export function createArcLedgerController({
       existingPeers: activeLedger?.peers || null,
       existingTables: Object.values(activeLedger?.customTables || {}).map(t => t?.schema).filter(Boolean),
       userRequest,
+      maxWorldbookChars: 120000,
       customSystemPrompt: getSettings().customPrompts?.schemaBootstrap || '',
       apiConfig: getEffectiveApiConfig('write'),
     });
