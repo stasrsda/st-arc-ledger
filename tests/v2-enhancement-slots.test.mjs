@@ -124,7 +124,7 @@ describe('Task 9: Optional Enhancement Slots — Decision Router & Embedding Rec
     });
 
     assert.equal(capturedRequests.length, 2); // 1 testConnection + 1 evaluateTurnRouting
-    assert.match(capturedRequests[1].url, /\/decisions:create$/);
+    assert.match(capturedRequests[1].url, /\/decisions$/);
     const reqBody = capturedRequests[1].body;
     assert.equal(reqBody.model, 'gemini-decision-1');
     assert.equal(reqBody.questions.trigger_deep_recall.type, 'noul');

@@ -301,9 +301,9 @@ function buildRouterTransport(cfg, systemPrompt, userPrompt, nativeDecisionsSpec
   }
 
   if (isNativeDecisionsApiConfig(cfg) && nativeDecisionsSpec) {
-    const endpoint = cleanBase.endsWith('/decisions:create')
+    const endpoint = cleanBase.endsWith('/decisions')
       ? cleanBase
-      : `${cleanBase}/decisions:create`;
+      : `${cleanBase}/decisions`;
     const headers = { 'Content-Type': 'application/json' };
     if (apiKey) headers['x-goog-api-key'] = apiKey;
     return {
