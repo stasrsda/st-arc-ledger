@@ -51,6 +51,10 @@ import { createReadTools } from './src/read-tools.js';
 import { shouldRunSubagent, runMemorySubagent, buildSubagentSystemPrompt } from './src/subagent-runner.js';
 import { syncNativeMainTools, unregisterAllNativeTools } from './src/native-tools-bridge.js';
 import {
+  isManagedDynamicWorldbook,
+  syncDynamicWorldbookToHost,
+} from './src/worldbook-sync.js';
+import {
   DEFAULT_DECISION_ROUTER_CONFIG,
   createDecisionRouter,
 } from './src/decision-router.js';
@@ -93,6 +97,7 @@ function createDefaultSettingsV2() {
     skipLatestFloor: true,
     autoRefreshStaticPrefix: true,
     observerWorldbookInit: false,
+    autoSyncDynamicWorldbook: false,
     requestTimeoutSec: 600,
     useNativeRegex: true,
     customRegexPatterns: [],
@@ -533,6 +538,9 @@ export function createArcLedgerController({
     autoRefreshTimer = setTimeout(() => {
       autoRefreshTimer = null;
       runAutoStaticRefresh({ force: activeLedger?.staticPrefixSnapshot === null });
+      if (getSettings().autoSyncDynamicWorldbook === true && activeLedger) {
+        void syncDynamicWorldbookNow({ bindToChat: true }).catch(() => {});
+      }
     }, Math.max(0, delayMs));
     autoRefreshTimer.unref?.();
   }
@@ -738,7 +746,9 @@ export function createArcLedgerController({
       return [];
     };
 
-    const bookNames = Array.from(bookNamesSet).slice(0, 12);
+    const bookNames = Array.from(bookNamesSet)
+      .filter(b => !isManagedDynamicWorldbook(b))
+      .slice(0, 12);
     for (const bName of bookNames) {
       let loaded = null;
       // 1. Native SillyTavern loadWorldInfo(name)
@@ -1503,6 +1513,34 @@ export function createArcLedgerController({
     return ok;
   }
 
+  async function syncDynamicWorldbookNow({ bindToChat = true } = {}) {
+    const ctx = getContext();
+    if (!ctx || ctx.groupId || !activeLedger) {
+      return { synced: false, reason: 'no_active_ledger' };
+    }
+    const charObj = ctx?.characters?.[ctx?.characterId];
+    const charName = charObj?.name || ctx?.name2 || '角色';
+    const userName = String(ctx?.name1 || '').trim() || '主角';
+    const res = await syncDynamicWorldbookToHost({
+      ctx,
+      ledger: activeLedger,
+      charName,
+      userName,
+      fetchImpl,
+      bindToChat,
+    });
+    if (res?.synced) {
+      recordTrace({
+        kind: 'dynamic_worldbook_sync',
+        bookName: res.bookName,
+        entryCount: res.entryCount,
+        peerEntryCount: res.peerEntryCount,
+        bound: res.bound,
+      });
+    }
+    return res;
+  }
+
   async function refreshStaticPrefix() {
     const ctx = getContext();
     if (!activeLedger) return null;
@@ -1860,6 +1898,7 @@ export function createArcLedgerController({
     triggerTruncateRefill,
     undoLastDeleteTruncate,
     refreshStaticPrefix,
+    syncDynamicWorldbookNow,
     runCardSchemaBootstrap,
     inferMissingRelations,
     seedTableInitialRows,
@@ -1952,6 +1991,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     let schemaProposalDraft = null;
     let schemaWizardStatus = '';
     let hostCheckOutput = '';
+    let wbSyncStatusMsg = '';
     let fetchedMainModels = [];
     let fetchedObsModels = [];
     let fetchedReflModels = [];
@@ -2195,12 +2235,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               <label class="arc-switch-pill"><input type="checkbox" id="arc-cfg-skip-latest" ${settings.skipLatestFloor !== false ? 'checked' : ''}/> 跳过最新楼（方便刷 Swipe）</label>
               <label class="arc-switch-pill"><input type="checkbox" id="arc-cfg-auto-refresh-static" ${settings.autoRefreshStaticPrefix !== false ? 'checked' : ''}/> 改动后自动刷新静态快照</label>
               <label class="arc-switch-pill"><input type="checkbox" id="arc-cfg-observer-wb-init" ${settings.observerWorldbookInit === true ? 'checked' : ''}/> 填表/重填附带出场角色世界书初始化</label>
+              <label class="arc-switch-pill"><input type="checkbox" id="arc-cfg-auto-sync-wb" ${settings.autoSyncDynamicWorldbook === true ? 'checked' : ''}/> 自动同步动态世界书副本（角色记忆+世界变化）</label>
               <label class="arc-switch-pill"><input type="checkbox" id="arc-cfg-native-regex" ${settings.useNativeRegex ? 'checked' : ''}/> 优先调用酒馆原生正则清洗</label>
             </div>
             <div class="arc-action-split">
               <div class="arc-action-group">
                 <button class="arc-btn primary" id="arc-run-backfill" ${status.backfillRunning ? 'disabled' : ''}>▶️ 立即补档 (${status.pendingFloors.length} 待归档)</button>
                 <button class="arc-btn" id="arc-run-manual-reflector">🧠 手动反思/压缩</button>
+                <button class="arc-btn" id="arc-sync-wb-now" title="把角色记忆、历史变化与世界演化同步为当前聊天专属世界书副本">📚 同步动态世界书</button>
                 <button class="arc-btn warn" id="arc-toggle-pause">${status.backfillPaused ? '▶️ 恢复补档' : '⏸️ 暂停补档'}</button>
                 <button class="arc-btn" id="arc-run-selfcheck">🧪 宿主自检</button>
               </div>
@@ -2211,6 +2253,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                 <button class="arc-btn danger" id="arc-do-refill">✂️ 砍头重填</button>
               </div>
             </div>
+            ${wbSyncStatusMsg ? `<div class="arc-muted" style="margin-top:8px;">${escapeHtml(wbSyncStatusMsg)}</div>` : ''}
             ${hostCheckOutput ? `<pre class="arc-pre" style="margin-top:10px;">${escapeHtml(hostCheckOutput)}</pre>` : ''}
           </div>
 
@@ -3089,6 +3132,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           skipLatestFloor: Boolean(backdrop.querySelector('#arc-cfg-skip-latest')?.checked),
           autoRefreshStaticPrefix: Boolean(backdrop.querySelector('#arc-cfg-auto-refresh-static')?.checked),
           observerWorldbookInit: Boolean(backdrop.querySelector('#arc-cfg-observer-wb-init')?.checked),
+          autoSyncDynamicWorldbook: Boolean(backdrop.querySelector('#arc-cfg-auto-sync-wb')?.checked),
           reflectorInterval: Math.max(0, Math.min(100, Math.floor(Number(backdrop.querySelector('#arc-cfg-reflector-interval')?.value) || 0))),
           requestTimeoutSec: timeoutSec,
           apiConfig: {
@@ -3192,7 +3236,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       backdrop.querySelector('#arc-prompt-details')?.addEventListener('toggle', e => {
         promptPanelOpen = Boolean(e.currentTarget?.open);
       });
-      for (const sel of ['#arc-cfg-enabled', '#arc-cfg-readmode', '#arc-cfg-budget', '#arc-cfg-gate', '#arc-cfg-native-regex', '#arc-cfg-auto-archive', '#arc-cfg-archive-every', '#arc-cfg-skip-latest', '#arc-cfg-auto-refresh-static', '#arc-cfg-observer-wb-init', '#arc-obs-stream', '#arc-cfg-reflector-interval', '#arc-cfg-timeout-sec']) {
+      for (const sel of ['#arc-cfg-enabled', '#arc-cfg-readmode', '#arc-cfg-budget', '#arc-cfg-gate', '#arc-cfg-native-regex', '#arc-cfg-auto-archive', '#arc-cfg-archive-every', '#arc-cfg-skip-latest', '#arc-cfg-auto-refresh-static', '#arc-cfg-observer-wb-init', '#arc-cfg-auto-sync-wb', '#arc-obs-stream', '#arc-cfg-reflector-interval', '#arc-cfg-timeout-sec']) {
         backdrop.querySelector(sel)?.addEventListener('change', async () => {
           saveOverviewForm();
           await controller.syncWaterlineNow();
@@ -3414,6 +3458,22 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         const f = Math.max(0, Math.floor(Number(backdrop.querySelector('#arc-refill-floor')?.value || 0)));
         if (!confirm(`确认从第 ${f} 楼起截断并重新填表？（未锁定的楼层观察与变化记录将被回滚并重跑）`)) return;
         await controller.triggerTruncateRefill(f);
+        render();
+      });
+      backdrop.querySelector('#arc-sync-wb-now')?.addEventListener('click', async e => {
+        saveOverviewForm();
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        wbSyncStatusMsg = '⏳ 正在生成并同步动态世界书副本...';
+        render();
+        try {
+          const res = await controller.syncDynamicWorldbookNow({ bindToChat: true });
+          wbSyncStatusMsg = res?.synced
+            ? `✅ 已同步动态世界书「${res.bookName}」（共 ${res.entryCount} 条：1 条世界演化总览 + ${res.peerEntryCount} 条角色演化档案${res.bound ? '，已自动绑定至当前聊天' : '，未覆盖你手动绑定的聊天世界书'}）`
+            : `⚠️ 未同步：${res?.reason || '当前无活跃账本'}`;
+        } catch (err) {
+          wbSyncStatusMsg = `❌ 同步失败：${err.message}`;
+        }
         render();
       });
       backdrop.querySelector('#arc-run-selfcheck')?.addEventListener('click', async () => {
