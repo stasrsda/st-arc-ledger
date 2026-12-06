@@ -14,7 +14,7 @@ import {
 const NON_PRESENT_FRAMES = new Set(['flashback', 'dream', 'hypothetical', 'ooc']);
 const VALID_PEER_STATUSES = new Set(['active', 'dormant', 'deceased', 'merged']);
 const TIER_RANK = { transient: 0, recurring: 1, core: 2 };
-const ROW_META_KEYS = new Set(['sourceFloor', 'lockedFields', 'fieldLockFloors', 'userLocked', 'updatedAt']);
+const ROW_META_KEYS = new Set(['sourceFloor', 'updatedFloor', 'lockedFields', 'fieldLockFloors', 'userLocked', 'updatedAt', '_fieldBackups']);
 
 function deepClone(value) {
   if (value === null || typeof value !== 'object') return value;
@@ -906,6 +906,22 @@ export function truncateFromFloor(ledger, fromFloor, { mode = 'delete', resetLoc
         row.fieldLockFloors = {};
         row.userLocked = false;
       }
+      // Roll back floor-bound field mutations on surviving rows (including global sourceFloor:null rows)
+      if (Array.isArray(row._fieldBackups) && row._fieldBackups.length > 0) {
+        const toRollback = row._fieldBackups
+          .filter(b => b && Number.isFinite(b.floor) && b.floor >= cutoff)
+          .sort((a, b) => b.floor - a.floor);
+        for (const b of toRollback) {
+          if (!dropLocked && !resetLocked && isFieldLocked(row, b.field)) continue;
+          if (b.hadPrev) {
+            row[b.field] = deepClone(b.prevValue);
+          } else {
+            delete row[b.field];
+          }
+          removedCount++;
+        }
+        row._fieldBackups = row._fieldBackups.filter(b => b && Number.isFinite(b.floor) && b.floor < cutoff);
+      }
       if (row.updatedFloor != null && row.updatedFloor >= cutoff) {
         row.updatedFloor = Math.max(sf ?? -1, cutoff - 1);
       }
@@ -1686,9 +1702,29 @@ export function upsertCustomTableRow(ledger, tableId, row, { sourceFloor = null,
     return null;
   }
 
+  const isFloorMutation = !fromUser && sourceFloor !== null && sourceFloor !== undefined && Number.isFinite(Number(sourceFloor));
+  const floorNum = isFloorMutation ? Math.floor(Number(sourceFloor)) : null;
+
   for (const [key, val] of Object.entries(row)) {
     if (ROW_META_KEYS.has(key) || val === undefined) continue;
     if (!fromUser && isFieldLocked(existing, key)) continue;
+    const prevVal = existing[key];
+    const changed = JSON.stringify(prevVal) !== JSON.stringify(val);
+    if (isFloorMutation && changed) {
+      if (!Array.isArray(existing._fieldBackups)) existing._fieldBackups = [];
+      const alreadyBackedUp = existing._fieldBackups.some(b => b.floor === floorNum && b.field === key);
+      if (!alreadyBackedUp) {
+        existing._fieldBackups.push({
+          floor: floorNum,
+          field: key,
+          hadPrev: Object.prototype.hasOwnProperty.call(existing, key),
+          prevValue: deepClone(prevVal),
+        });
+      }
+    } else if ((fromUser || sourceFloor === null) && Array.isArray(existing._fieldBackups)) {
+      // New baseline from user edit or global re-seed clears obsolete backups for this field
+      existing._fieldBackups = existing._fieldBackups.filter(b => b.field !== key);
+    }
     existing[key] = deepClone(val);
   }
 

@@ -671,6 +671,51 @@ test('relation attitudeHistory auto-records previous attitudes on change and pru
   assert.equal(rel.attitudeHistory[0].floor, 0);
 });
 
+test('truncateFromFloor rolls back floor-level field mutations on global custom table rows', () => {
+  const ledger = createEmptyLedger({ ledgerId: 'lg_tbl_rollback', boundChatId: 'c_tbl_rb' });
+  upsertCustomTableSchema(ledger, {
+    tableId: 'tbl_appearance',
+    name: '外貌演化表',
+    primaryKey: 'peer_id',
+    columns: [
+      { key: 'peer_id', label: '人物标识' },
+      { key: 'name', label: '姓名' },
+      { key: 'appearance_changes', label: '变化记录' },
+    ],
+  });
+
+  // Global initial row (sourceFloor: null)
+  upsertCustomTableRow(ledger, 'tbl_appearance', {
+    peer_id: 'peer_lin',
+    name: '林知夏',
+    appearance_changes: '初始状态',
+  }, { sourceFloor: null, fromUser: false });
+
+  // Floor 2 mutation
+  upsertCustomTableRow(ledger, 'tbl_appearance', {
+    peer_id: 'peer_lin',
+    appearance_changes: '2楼：淋雨受寒面色苍白',
+  }, { sourceFloor: 2, fromUser: false });
+
+  // Floor 5 mutation
+  upsertCustomTableRow(ledger, 'tbl_appearance', {
+    peer_id: 'peer_lin',
+    appearance_changes: '5楼：伤愈气色转红润',
+  }, { sourceFloor: 5, fromUser: false });
+
+  const row = ledger.customTables.tbl_appearance.rows[0];
+  assert.equal(row.appearance_changes, '5楼：伤愈气色转红润');
+
+  // Truncate from floor 5 -> rolls back to floor 2 state
+  truncateFromFloor(ledger, 5, { mode: 'refill' });
+  assert.equal(row.appearance_changes, '2楼：淋雨受寒面色苍白');
+
+  // Truncate from floor 0 -> rolls back to initial global baseline while keeping the row
+  truncateFromFloor(ledger, 0, { mode: 'refill' });
+  assert.equal(ledger.customTables.tbl_appearance.rows.length, 1);
+  assert.equal(row.appearance_changes, '初始状态');
+});
+
 
 
 
