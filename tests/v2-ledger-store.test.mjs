@@ -624,6 +624,27 @@ test('applyObserverDelta normalizes thread status aliases (active -> open) and p
   assert.equal(rel.openKnots[0].status, 'open');
 });
 
+test('applyObserverDelta resolves peerSignals.peerId alias and never creates nameless phantom peer_ entries', () => {
+  const ledger = createEmptyLedger({ ledgerId: 'lg_no_phantom', boundChatId: 'c_no_phantom' });
+  applyObserverDelta(ledger, 0, {
+    peerSignals: [
+      { id: 'peer_su_wantang', name: '苏晚棠', tier: 'core' },
+    ],
+  }, { floorFingerprint: computeFingerprint('floor 0') });
+
+  applyObserverDelta(ledger, 1, {
+    peerSignals: [
+      { peerId: 'peer_su_wantang', currentMindset: '担心药铺亏空' },
+      { tier: 'core' }, // nameless & id-less -> must be ignored
+      { id: 'user', name: '主角' }, // user -> must not create peer
+    ],
+  }, { floorFingerprint: computeFingerprint('floor 1') });
+
+  assert.deepEqual(Object.keys(ledger.peers), ['peer_su_wantang']);
+  assert.equal(ledger.peers.peer_su_wantang.currentMindset, '担心药铺亏空');
+});
+
+
 
 
 

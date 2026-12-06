@@ -1003,14 +1003,27 @@ export function applyObserverDelta(ledger, floor, delta = {}, options = {}) {
 
   for (const sig of rawPeerSignals) {
     if (!sig || typeof sig !== 'object') continue;
-    const rawId = sig.id || generateShortUid('peer');
+    const explicitId = String(sig.id || sig.peerId || sig.peer_id || '').trim();
+    const cleanName = String(sig.name || '').trim();
+    if (explicitId === 'user') continue;
+    if (!explicitId && !cleanName) continue; // Never invent nameless phantom peer_xxx entries
+
+    let rawId = explicitId;
+    if (!rawId && cleanName) {
+      const matched = Object.values(ledger.peers || {}).find(
+        p => p && p.status !== 'merged' && (p.name === cleanName || (Array.isArray(p.aliases) && p.aliases.includes(cleanName))),
+      );
+      rawId = matched ? matched.id : generateShortUid('peer');
+    }
     const peerId = resolveCanonicalPeerId(ledger, rawId);
+    if (!peerId || peerId === 'user') continue;
     const existing = ledger.peers[peerId];
 
     if (!existing) {
+      if (!cleanName && /^peer_[a-z0-9]+_[a-z0-9]+$/i.test(peerId)) continue;
       ledger.peers[peerId] = {
         id: peerId,
-        name: sig.name || peerId,
+        name: cleanName || peerId,
         aliases: dedupeStrings(sig.aliases),
         tier: sig.tier || 'transient',
         status: VALID_PEER_STATUSES.has(sig.status) ? sig.status : 'active',
