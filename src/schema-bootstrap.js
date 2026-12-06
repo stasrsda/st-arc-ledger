@@ -84,16 +84,15 @@ function buildWorldbookDigest(worldInfoEntries, maxChars = MAX_WORLDBOOK_DIGEST_
     if (typeof entry === 'string') {
       formatted = entry.trim();
     } else if (typeof entry === 'object') {
-      const title = String(
-        entry.comment ||
-          entry.title ||
-          (Array.isArray(entry.key) ? entry.key.join(', ') : '') ||
-          (Array.isArray(entry.keys) ? entry.keys.join(', ') : '') ||
-          '',
-      ).trim();
+      const rawKeys = Array.isArray(entry.key)
+        ? entry.key
+        : (Array.isArray(entry.keys) ? entry.keys : []);
+      const cleanKeys = rawKeys.map(k => String(k || '').trim()).filter(Boolean);
+      const title = String(entry.comment || entry.title || cleanKeys.join(', ') || '').trim();
+      const keyTag = cleanKeys.length > 0 ? ` (keys/aliases: ${cleanKeys.join(', ')})` : '';
       const body = String(entry.content || entry.entry || '').trim();
       if (!title && !body) continue;
-      formatted = title ? `[${title}] ${body}` : body;
+      formatted = title ? `[${title}]${keyTag} ${body}` : body;
     }
 
     if (!formatted) continue;
@@ -290,7 +289,7 @@ export async function proposeCardSchemas({
       ],
       disableBuiltins: [],
       initialSeeds: {
-        peers: [{ id: 'peer_example', name: '角色名', tier: 'core', summary: '简介', factionIds: ['fac_example'] }],
+        peers: [{ id: 'peer_example', name: '角色名', aliases: ['别名/字/号/常见称呼'], tier: 'core', summary: '简介', factionIds: ['fac_example'] }],
         locations: [{ id: 'loc_example', name: '地点名', status: '当前状态', description: '简介' }],
         factions: [{ id: 'fac_example', name: '势力名', stance: '立场', description: '简介' }],
         relations: [{ fromId: 'peer_example', toId: 'user', label: '关系称谓（如义兄妹/未婚夫妻/上下属）', surfaceAttitude: '表面态度', innerAttitude: '内心真实态度' }],
@@ -726,4 +725,41 @@ export async function inferPeerRelations({
   const parsed = parseRobustJson(choice.content);
   const relations = Array.isArray(parsed?.relations) ? parsed.relations.filter(x => x && typeof x === 'object') : [];
   return { relations };
+}
+
+/**
+ * Deterministically harvests character aliases from bound SillyTavern worldbook entry `key`/`keys`
+ * whenever an entry's title/keys match an existing peer's name, merging into `peer.aliases[]`.
+ */
+export function syncWorldbookAliasesToPeers(ledger, worldInfoEntries = []) {
+  if (!ledger?.peers || !Array.isArray(worldInfoEntries) || worldInfoEntries.length === 0) return 0;
+  let added = 0;
+  const peers = Object.values(ledger.peers).filter(p => p && p.status !== 'merged' && p.name);
+  for (const entry of worldInfoEntries) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rawKeys = Array.isArray(entry.key)
+      ? entry.key
+      : (Array.isArray(entry.keys) ? entry.keys : []);
+    const cleanKeys = rawKeys
+      .map(k => String(k || '').trim())
+      .filter(k => k.length >= 2 && k.length <= 12 && !/^[a-z0-9_[\]]+$/i.test(k));
+    if (cleanKeys.length < 2) continue;
+    const comment = String(entry.comment || entry.title || '').trim();
+    for (const p of peers) {
+      if (p.userLocked === true || (Array.isArray(p.lockedFields) && p.lockedFields.includes('aliases'))) continue;
+      const matchesPeer = comment.includes(p.name) || cleanKeys.includes(p.name);
+      if (!matchesPeer) continue;
+      const current = new Set(Array.isArray(p.aliases) ? p.aliases : []);
+      let changed = false;
+      for (const k of cleanKeys) {
+        if (k !== p.name && !current.has(k)) {
+          current.add(k);
+          changed = true;
+          added++;
+        }
+      }
+      if (changed) p.aliases = Array.from(current);
+    }
+  }
+  return added;
 }

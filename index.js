@@ -29,6 +29,7 @@ import {
   exportTableTemplates,
   importTableTemplates,
   inferPeerRelations,
+  syncWorldbookAliasesToPeers,
 } from './src/schema-bootstrap.js';
 import { runObserverBatch, runDialecticReflector } from './src/write-agents.js';
 import {
@@ -1260,10 +1261,11 @@ export function createArcLedgerController({
     });
     const before = (activeLedger.relations || []).length;
     applySchemaProposal(activeLedger, { tables: [], initialSeeds: { relations } }, { mode: 'append' });
+    const aliasesAdded = syncWorldbookAliasesToPeers(activeLedger, worldInfoEntries);
     const after = (activeLedger.relations || []).length;
     await persistLedger(activeLedger, { immediate: true });
     emitStatusChange();
-    return { added: Math.max(0, after - before), total: after };
+    return { added: Math.max(0, after - before), total: after, aliasesAdded };
   }
 
   async function confirmSchemaProposal(proposal, options = {}) {
