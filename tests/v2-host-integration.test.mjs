@@ -479,3 +479,148 @@ test('Task 10.6: enhancement slot error surfaces in getVisibleErrors() and abort
   const errorsB = controller.getVisibleErrors();
   assert.ok(errorsB.length >= 2);
 });
+
+test('Task 10.7 (Review Round 1): saveActiveLedger({ immediate: true }) persists edits and sets arc_ledger_ref', async () => {
+  const { ctx, getSaveMetadataCalls } = createMockSTContext();
+  const storageAdapter = createStorageAdapter({ fetchImpl: null, debounceMs: 0 });
+  const controller = createArcLedgerController({
+    getContext: () => ctx,
+    storageAdapter,
+  });
+
+  await controller.onChatChanged();
+  const ledger = controller.getActiveLedger();
+  ledger.observations.push({
+    id: 'obs_ui_edit_1',
+    sourceFloor: 0,
+    category: 'event',
+    frame: 'present',
+    fact: '用户通过 UI 手动添加的观察事实',
+    knownBy: ['user'],
+    pinned: true,
+    userLocked: true,
+    verifiedQuotes: [],
+  });
+
+  const ref = await controller.saveActiveLedger({ immediate: true });
+  assert.ok(ref && ref.ledgerId === ledger.ledgerId, 'saveActiveLedger({ immediate: true }) must persist and return thin ref');
+  assert.ok(ctx.chatMetadata.arc_ledger_ref, 'ctx.chatMetadata.arc_ledger_ref must be written');
+  assert.ok(getSaveMetadataCalls() >= 1, 'ctx.saveMetadata must be invoked');
+
+  const reloaded = await storageAdapter.loadLedger(ref, ctx.chatId);
+  assert.equal(reloaded.status, 'ok');
+  assert.equal(reloaded.ledger.observations.length, 1);
+  assert.equal(reloaded.ledger.observations[0].id, 'obs_ui_edit_1');
+});
+
+test('Task 10.8 (Review Round 1): syncWaterlineNow detects dirtyFloors on edit and truncates+persists with undo on delete', async () => {
+  const { ctx } = createMockSTContext();
+  const storageAdapter = createStorageAdapter({ fetchImpl: null, debounceMs: 0 });
+  const controller = createArcLedgerController({
+    getContext: () => ctx,
+    storageAdapter,
+  });
+
+  await controller.onChatChanged();
+  const ledger = controller.getActiveLedger();
+  applyObserverDelta(
+    ledger,
+    0,
+    { observations: [{ id: 'obs_f0', category: 'event', fact: '初始楼层0' }] },
+    { floorFingerprint: { len: ctx.chat[0].mes.length, hash: 'orig_f0' } },
+  );
+  applyObserverDelta(
+    ledger,
+    2,
+    { observations: [{ id: 'obs_f2', category: 'event', fact: '楼层2事件' }] },
+    { floorFingerprint: { len: ctx.chat[2].mes.length, hash: 'orig_f2' } },
+  );
+
+  // Simulate editing floor 0 -> syncWaterlineNow must surface dirtyFloors
+  ctx.chat[0].mes = '完全改写后的破庙开场剧情，正文长度和指纹均已变化。';
+  const editRes = await controller.syncWaterlineNow();
+  assert.ok(editRes.dirtyFloors.includes(0), 'syncWaterlineNow must detect dirty floor 0');
+  assert.ok(controller.getRuntimeStatus().dirtyFloors.includes(0));
+
+  // Simulate deleting floors 2 and 3 -> eligible floor shrinks to 0, triggering truncation + undo + persist
+  ctx.chat.splice(2, 2);
+  const delRes = await controller.syncWaterlineNow();
+  assert.equal(delRes.truncated, true);
+  assert.equal(controller.getRuntimeStatus().hasDeleteUndo, true);
+  assert.ok(ctx.chatMetadata.arc_ledger_ref, 'truncation must persist ledger ref');
+});
+
+test('Task 10.9 (Review Round 1): Decision Router receives v2 thread schema (title/detail/triggerCues) and custom tables use tableId schema contract', async () => {
+  const { ctx } = createMockSTContext();
+  const storageAdapter = createStorageAdapter({ fetchImpl: null, debounceMs: 0 });
+  let capturedRouterPrompt = '';
+
+  const controller = createArcLedgerController({
+    getContext: () => ctx,
+    storageAdapter,
+    fetchImpl: async (url, opts) => {
+      if (String(url).includes('decision-router')) {
+        capturedRouterPrompt = opts.body;
+        return createJsonResponse({
+          choices: [{ message: { content: JSON.stringify({ trigger_deep_recall: false, scene_changed: false }) } }],
+        });
+      }
+      return createJsonResponse({ choices: [{ message: { content: '{}' } }] });
+    },
+  });
+
+  controller.updateSettings({
+    readMode: 'hybrid_subagent',
+    subagentGateMode: 'auto',
+    decisionRouterConfig: {
+      enabled: true,
+      baseUrl: 'https://decision-router.local/v1',
+      apiKey: 'sk-r',
+      model: 'fast-r',
+      timeoutMs: 500,
+    },
+  });
+
+  await controller.onChatChanged();
+  const ledger = controller.getActiveLedger();
+  applyObserverDelta(
+    ledger,
+    1,
+    {
+      threads: [
+        {
+          id: 'th_v2_1',
+          type: 'plot_mystery',
+          title: '火漆密信之谜',
+          detail: '苏清寒袖中滑落的密信尚未拆封',
+          involvedPeers: ['peer_su'],
+          knownBy: ['peer_su', 'user'],
+          triggerCues: ['密信', '火漆'],
+          status: 'armed',
+        },
+      ],
+    },
+    { floorFingerprint: { len: ctx.chat[1].mes.length, hash: 'fp1' } },
+  );
+
+  await controller.onGenerateInterceptor(ctx.chat, 32000, () => {}, 'normal');
+  assert.ok(capturedRouterPrompt.includes('火漆密信之谜'), 'Decision Router candidate text must include v2 thread.title');
+  assert.ok(capturedRouterPrompt.includes('火漆'), 'Decision Router candidate text must include v2 thread.triggerCues');
+
+  // Verify confirmSchemaProposal works with tableId contract (normalized to tbl_sect_arts)
+  const applied = await controller.confirmSchemaProposal({
+    tables: [
+      {
+        tableId: 'tbl_sect_arts',
+        name: '宗门功法表',
+        primaryKey: 'name',
+        columns: [
+          { key: 'name', label: '功法' },
+          { key: 'realm', label: '境界' },
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(applied.addedTables, ['tbl_sect_arts']);
+  assert.equal(ledger.customTables.tbl_sect_arts?.schema?.tableId, 'tbl_sect_arts');
+});

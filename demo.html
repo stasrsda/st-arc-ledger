@@ -117,7 +117,7 @@
               message: {
                 content: JSON.stringify({
                   tables: [{
-                    id: 'sect_arts',
+                    tableId: 'sect_arts',
                     name: '宗门功法与境界表',
                     primaryKey: 'name',
                     columns: [
@@ -281,11 +281,13 @@
         }],
         threads: [{
           id: 'th_letter',
-          kind: 'mystery',
-          summary: '苏清寒袖中滑落的火漆密信尚未拆阅',
-          triggerCondition: '两人独处或被主动提起密信时',
+          type: 'plot_mystery',
+          title: '火漆密信尚未拆阅',
+          detail: '苏清寒袖中滑落的半封火漆密信被惊雷打断未能拆看',
+          involvedPeers: ['peer_su'],
+          knownBy: ['peer_su', 'user'],
+          triggerCues: ['密信', '两人独处'],
           status: 'armed',
-          owners: ['peer_su'],
         }],
         relations: [{
           fromId: 'peer_su',

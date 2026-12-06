@@ -737,7 +737,16 @@ export function createArcLedgerController({
             candidates: (activeLedger.threads || [])
               .filter(t => t.status === 'open' || t.status === 'armed')
               .slice(0, 8)
-              .map(t => ({ id: t.id, text: t.summary || t.context || '' })),
+              .map(t => ({
+                id: t.id,
+                text: [
+                  t.title || t.summary || t.context || '',
+                  t.detail || '',
+                  ...(Array.isArray(t.triggerCues) ? t.triggerCues : []),
+                ]
+                  .filter(Boolean)
+                  .join(' | '),
+              })),
           });
           recordTrace({
             kind: 'decision_router',
@@ -1164,6 +1173,27 @@ export function createArcLedgerController({
     return { ...lastCompiledSnapshot };
   }
 
+  async function syncWaterlineNow() {
+    const ctx = getContext();
+    if (!ctx || ctx.groupId || !activeLedger || !Array.isArray(ctx.chat)) {
+      return null;
+    }
+    await ensureNativeRegex();
+    const cleaned = cleanChatRange(ctx.chat, 0, ctx.chat.length - 1, buildCleanerOptions());
+    const water = syncWaterlineWithChat(activeLedger, cleaned);
+    runtimeStatus.dirtyFloors = water.dirtyFloors || [];
+    runtimeStatus.pendingFloors = water.pendingFloors || [];
+    if (runtimeStatus.dirtyFloors.length === 0) {
+      runtimeStatus.dirtyBannerIgnored = false;
+    }
+    runtimeStatus.hasDeleteUndo = Boolean(activeLedger.undoBuffer?.snapshot);
+    if (water.truncated) {
+      await persistLedger(activeLedger, { immediate: true });
+    }
+    emitStatusChange();
+    return water;
+  }
+
   function subscribeStatus(fn) {
     statusListeners.add(fn);
     return () => statusListeners.delete(fn);
@@ -1181,6 +1211,7 @@ export function createArcLedgerController({
     getLastCompiledSnapshot,
     onChatChanged,
     onGenerateInterceptor,
+    syncWaterlineNow,
     runBackfill,
     pauseBackfill,
     resumeBackfill,
@@ -1192,7 +1223,7 @@ export function createArcLedgerController({
     abortCurrentRecall,
     resolveConflict,
     purgeLegacyMetadata,
-    saveActiveLedger: persistLedger,
+    saveActiveLedger: (opts = {}) => persistLedger(activeLedger, opts),
     testSlotConnection,
     fetchSlotModels,
     runHostSelfCheck,
@@ -1651,10 +1682,21 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               return `
                 <div class="arc-kanban-col">
                   <div class="arc-kanban-hdr"><span>${st.toUpperCase()}</span><span>${items.length}</span></div>
-                  ${items.map(t => `
+                  ${items.map(t => {
+                    const title = t.title || t.summary || t.context || t.id;
+                    const detail = t.detail || '';
+                    const cues = Array.isArray(t.triggerCues) && t.triggerCues.length > 0
+                      ? t.triggerCues.join('、')
+                      : (t.triggerCondition || t.resolveCondition || '-');
+                    const peersText = (t.involvedPeers || t.owners || []).join(', ');
+                    return `
                     <div class="arc-card" style="padding:8px;margin-bottom:8px;">
-                      <div style="font-size:12px;font-weight:600;margin-bottom:4px;">${escapeHtml(t.summary || t.context || t.id)}</div>
-                      <div class="arc-muted" style="margin-bottom:6px;">条件: ${escapeHtml(t.triggerCondition || t.resolveCondition || '-')}</div>
+                      <div style="font-size:12px;font-weight:600;margin-bottom:4px;">
+                        <span class="arc-tag muted">${escapeHtml(t.type || t.kind || 'plot_mystery')}</span>
+                        ${escapeHtml(title)}
+                      </div>
+                      ${detail ? `<div class="arc-muted" style="margin-bottom:4px;">${escapeHtml(detail)}</div>` : ''}
+                      <div class="arc-muted" style="margin-bottom:4px;">触发线索: ${escapeHtml(cues)}${peersText ? ` | 涉及: ${escapeHtml(peersText)}` : ''}</div>
                       <div style="display:flex;gap:4px;flex-wrap:wrap;">
                         <select class="arc-select arc-th-status" data-id="${escapeHtml(t.id)}" style="padding:2px 4px;font-size:11px;">
                           ${statuses.map(s => `<option value="${s}" ${st === s ? 'selected' : ''}>${s}</option>`).join('')}
@@ -1662,7 +1704,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                         <button class="arc-btn arc-th-lock" data-id="${escapeHtml(t.id)}" style="padding:2px 6px;font-size:11px;">${t.userLocked ? '🔓' : '🔒P0'}</button>
                       </div>
                     </div>
-                  `).join('') || '<div class="arc-muted">空</div>'}
+                  `;
+                  }).join('') || '<div class="arc-muted">空</div>'}
                 </div>
               `;
             }).join('')}
@@ -1710,35 +1753,46 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             ` : ''}
           </div>
 
-          ${tables.map(tbl => `
+          ${tables.map(tbl => {
+            const schema = tbl?.schema;
+            if (!schema) return '';
+            const tid = schema.tableId;
+            const cols = Array.isArray(schema.columns) ? schema.columns : [];
+            const pk = schema.primaryKey || cols[0]?.key || 'id';
+            const rows = Array.isArray(tbl.rows) ? tbl.rows : [];
+            return `
             <div class="arc-card">
               <div class="arc-card-title">
-                <span>📋 ${escapeHtml(tbl.name || tbl.id)} <span class="arc-tag muted">${escapeHtml(tbl.id)}</span></span>
+                <span>📋 ${escapeHtml(schema.name || tid)} <span class="arc-tag muted">${escapeHtml(tid)}</span></span>
                 <div style="display:flex;gap:6px;">
-                  <button class="arc-btn arc-tbl-add-row" data-tid="${escapeHtml(tbl.id)}">＋ 加一行</button>
-                  <button class="arc-btn danger arc-tbl-del" data-tid="${escapeHtml(tbl.id)}">删除表</button>
+                  <button class="arc-btn arc-tbl-add-row" data-tid="${escapeHtml(tid)}">＋ 加一行</button>
+                  <button class="arc-btn danger arc-tbl-del" data-tid="${escapeHtml(tid)}">删除表</button>
                 </div>
               </div>
               <table class="arc-table">
                 <thead>
                   <tr>
-                    ${(tbl.columns || []).map(c => `<th>${escapeHtml(c.label || c.key)}</th>`).join('')}
+                    ${cols.map(c => `<th>${escapeHtml(c.label || c.key)}</th>`).join('')}
                     <th>操作</th>
                   </tr>
                 </thead>
                 <tbody>
-                  ${(tbl.rows || []).map(row => `
+                  ${rows.map(row => {
+                    const pkVal = String(row?.[pk] ?? '');
+                    return `
                     <tr>
-                      ${(tbl.columns || []).map(c => `
-                        <td><input class="arc-input arc-tbl-cell" data-tid="${escapeHtml(tbl.id)}" data-rid="${escapeHtml(row.id)}" data-col="${escapeHtml(c.key)}" style="width:100%" value="${escapeHtml(row.cells?.[c.key] ?? '')}"/></td>
+                      ${cols.map(c => `
+                        <td><input class="arc-input arc-tbl-cell" data-tid="${escapeHtml(tid)}" data-pk="${escapeHtml(pkVal)}" data-col="${escapeHtml(c.key)}" style="width:100%" value="${escapeHtml(row?.[c.key] ?? '')}"/></td>
                       `).join('')}
-                      <td><button class="arc-btn arc-tbl-row-lock" data-tid="${escapeHtml(tbl.id)}" data-rid="${escapeHtml(row.id)}">${row.userLocked ? '🔓' : '🔒'}</button></td>
+                      <td><button class="arc-btn arc-tbl-row-lock" data-tid="${escapeHtml(tid)}" data-pk="${escapeHtml(pkVal)}">${row.userLocked ? '🔓' : '🔒'}</button></td>
                     </tr>
-                  `).join('') || `<tr><td colspan="${(tbl.columns?.length || 0) + 1}" class="arc-muted" style="text-align:center;">暂无数据行</td></tr>`}
+                  `;
+                  }).join('') || `<tr><td colspan="${cols.length + 1}" class="arc-muted" style="text-align:center;">暂无数据行</td></tr>`}
                 </tbody>
               </table>
             </div>
-          `).join('') || '<div class="arc-card arc-muted">暂无自定义扩展表，可使用上方 AI 读卡建表向导或新建空白表。</div>'}
+          `;
+          }).join('') || '<div class="arc-card arc-muted">暂无自定义扩展表，可使用上方 AI 读卡建表向导或新建空白表。</div>'}
         `;
       } else if (activeTab === 'trace') {
         const traces = controller.getTraceLog();
@@ -2061,14 +2115,21 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       backdrop.querySelector('#arc-add-thread')?.addEventListener('click', async () => {
         const cur = controller.getActiveLedger();
         if (!cur) return;
+        const floorNum = Math.max(0, cur.lastArchivedFloor);
         cur.threads.push({
           id: generateShortUid('th_m'),
-          kind: 'promise',
-          summary: '新埋入的伏笔 / 未完之事',
-          triggerCondition: '两人独处时触发',
+          type: 'promise',
+          title: '新埋入的伏笔 / 未完之事',
+          detail: '可在此补充伏笔细节与预期走向',
+          involvedPeers: ['user'],
+          knownBy: ['user'],
+          triggerCues: ['两人独处'],
           status: 'open',
-          owners: ['user'],
-          sourceFloor: Math.max(0, cur.lastArchivedFloor),
+          createdFloor: floorNum,
+          sourceFloor: floorNum,
+          updatedFloor: floorNum,
+          lockedFields: [],
+          fieldLockFloors: {},
           userLocked: true,
         });
         await controller.saveActiveLedger({ immediate: true });
@@ -2134,7 +2195,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (!cur) return;
         const tid = generateShortUid('tbl');
         upsertCustomTableSchema(cur, {
-          id: tid,
+          tableId: tid,
           name: '自定义记录表',
           primaryKey: 'name',
           columns: [
@@ -2171,11 +2232,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       backdrop.querySelectorAll('.arc-tbl-add-row').forEach(btn => {
         btn.addEventListener('click', async () => {
           const cur = controller.getActiveLedger();
-          if (!cur) return;
-          upsertCustomTableRow(cur, btn.dataset.tid, {
-            id: generateShortUid('row'),
-            cells: { name: '新条目' },
-          });
+          const tbl = cur?.customTables?.[btn.dataset.tid];
+          if (!cur || !tbl?.schema) return;
+          const pk = tbl.schema.primaryKey || tbl.schema.columns?.[0]?.key || 'id';
+          const newRow = { [pk]: `新条目_${generateShortUid('r').slice(-4)}` };
+          upsertCustomTableRow(cur, btn.dataset.tid, newRow, { fromUser: true });
           await controller.saveActiveLedger({ immediate: false });
           render();
         });
@@ -2193,22 +2254,40 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         inp.addEventListener('change', async () => {
           const cur = controller.getActiveLedger();
           const tbl = cur?.customTables?.[inp.dataset.tid];
-          const row = tbl?.rows?.find(r => r.id === inp.dataset.rid);
-          if (row) {
-            row.cells = row.cells || {};
-            row.cells[inp.dataset.col] = inp.value;
+          if (!cur || !tbl?.schema) return;
+          const pk = tbl.schema.primaryKey || tbl.schema.columns?.[0]?.key || 'id';
+          const row = tbl.rows?.find(r => String(r?.[pk] ?? '') === inp.dataset.pk);
+          if (!row) return;
+          if (inp.dataset.col === pk) {
+            row[pk] = inp.value;
             row.userLocked = true;
-            await controller.saveActiveLedger({ immediate: false });
+            cur.staticPrefixSnapshot = null;
+          } else {
+            upsertCustomTableRow(
+              cur,
+              inp.dataset.tid,
+              { [pk]: row[pk], [inp.dataset.col]: inp.value, userLocked: true },
+              { fromUser: true },
+            );
           }
+          await controller.saveActiveLedger({ immediate: false });
+          if (inp.dataset.col === pk) render();
         });
       });
       backdrop.querySelectorAll('.arc-tbl-row-lock').forEach(btn => {
         btn.addEventListener('click', async () => {
           const cur = controller.getActiveLedger();
           const tbl = cur?.customTables?.[btn.dataset.tid];
-          const row = tbl?.rows?.find(r => r.id === btn.dataset.rid);
+          if (!cur || !tbl?.schema) return;
+          const pk = tbl.schema.primaryKey || tbl.schema.columns?.[0]?.key || 'id';
+          const row = tbl.rows?.find(r => String(r?.[pk] ?? '') === btn.dataset.pk);
           if (row) {
-            row.userLocked = !row.userLocked;
+            upsertCustomTableRow(
+              cur,
+              btn.dataset.tid,
+              { [pk]: row[pk], userLocked: !row.userLocked },
+              { fromUser: true },
+            );
             await controller.saveActiveLedger({ immediate: false });
             render();
           }
@@ -2260,14 +2339,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     for (const evtName of [ev.MESSAGE_SWIPED, ev.MESSAGE_DELETED, ev.MESSAGE_EDITED]) {
       if (evtName) {
         ctx.eventSource.on(evtName, () => {
-          const liveCtx = globalThis?.SillyTavern?.getContext?.();
-          const ledger = controller.getActiveLedger();
-          if (liveCtx && ledger && !liveCtx.groupId && Array.isArray(liveCtx.chat)) {
-            const cleaned = cleanChatRange(liveCtx.chat, 0, liveCtx.chat.length - 1, {
-              useNativeRegex: Boolean(controller.getSettings().useNativeRegex),
-            });
-            syncWaterlineWithChat(ledger, cleaned);
-          }
+          void controller.syncWaterlineNow();
         });
       }
     }
