@@ -7,6 +7,7 @@
  */
 
 import { cleanChatRange, loadNativeRegexEngine } from './src/regex-cleaner.js';
+import { buildRelationGraphView } from './src/relation-graph.js';
 import { createStorageAdapter } from './src/storage-adapter.js';
 import {
   createEmptyLedger,
@@ -1537,6 +1538,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     let obsStatusMsg = '';
     let drStatusMsg = '';
     let embStatusMsg = '';
+    let peersViewMode = 'graph'; // 'graph' | 'list'
+    let graphSelectedPeerId = 'user';
+    let graphSearchQuery = '';
+    let graphFactionFilter = 'ALL';
+    let graphZoom = 1;
+    let graphPanX = 0;
+    let graphPanY = 0;
 
     const backdrop = document.createElement('div');
     backdrop.id = 'arc-ledger-modal';
@@ -1939,6 +1947,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         const activePeers = peersArr.filter(p => p.status !== 'dormant' && p.status !== 'deceased' && p.status !== 'merged');
         const dormantPeers = peersArr.filter(p => p.status === 'dormant');
         const deceasedPeers = peersArr.filter(p => p.status === 'deceased');
+        const peerNameOf = pid => {
+          if (pid === 'user') return '主角 (user)';
+          return ledger.peers?.[pid]?.name || pid;
+        };
         const renderPeerCard = p => `
           <div style="border-top:1px solid rgba(148,163,184,0.15);padding-top:8px;margin-top:8px;">
             <div class="arc-toolbar">
@@ -1961,73 +1973,162 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             </div>
           </div>
         `;
-        const peerSectionsHtml = [
-          ...activeTiers.map(tier => {
-            const list = activePeers.filter(p => (p.tier || 'recurring') === tier);
-            if (list.length === 0) return '';
-            return `
-              <div class="arc-card">
-                <div class="arc-card-title"><span>人物分层：${tier.toUpperCase()} (${list.length})</span></div>
-                ${list.map(renderPeerCard).join('')}
-              </div>
-            `;
-          }),
-          dormantPeers.length > 0 ? `
-            <div class="arc-card">
-              <div class="arc-card-title"><span>休眠人物：DORMANT (${dormantPeers.length})</span></div>
-              ${dormantPeers.map(renderPeerCard).join('')}
-            </div>
-          ` : '',
-          deceasedPeers.length > 0 ? `
-            <div class="arc-card">
-              <div class="arc-card-title"><span>已故人物：DECEASED (${deceasedPeers.length})</span></div>
-              ${deceasedPeers.map(renderPeerCard).join('')}
-            </div>
-          ` : '',
-        ].filter(Boolean).join('');
 
-        body.innerHTML = `
-          <div class="arc-card">
-            <div class="arc-card-title"><span>🔀 一键合并别名角色 (Peer Alias Merge)</span></div>
-            <div class="arc-toolbar">
-              <select class="arc-select" id="arc-merge-src">
-                <option value="">选择被合并角色...</option>
-                ${peersArr.map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(p.id)})</option>`).join('')}
-              </select>
-              <span>➔ 合并入</span>
-              <select class="arc-select" id="arc-merge-dst">
-                <option value="">选择目标主角色...</option>
-                ${peersArr.map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(p.id)})</option>`).join('')}
-              </select>
-              <button class="arc-btn primary" id="arc-do-merge-peer">确认合并</button>
-            </div>
-          </div>
-
-          ${peerSectionsHtml || '<div class="arc-card arc-muted">暂无人物档案。</div>'}
-
-          <div class="arc-card">
-            <div class="arc-card-title"><span>🕸️ 有向关系网 (User↔NPC & NPC↔NPC · ${(ledger.relations || []).length})</span></div>
-            <table class="arc-table">
-              <thead><tr><th>有向边</th><th>关系标签</th><th>表层 / 内心态度</th><th>心结 / 锁定</th></tr></thead>
-              <tbody>
-                ${(ledger.relations || []).map(r => `
-                  <tr>
-                    <td><strong>${escapeHtml(r.fromId)} ➔ ${escapeHtml(r.toId)}</strong></td>
-                    <td><input class="arc-input arc-rel-label" data-id="${escapeHtml(r.id)}" value="${escapeHtml(r.label || '')}"/></td>
-                    <td>
-                      <div class="arc-muted">表: ${escapeHtml(r.surfaceAttitude || '-')}</div>
-                      <div class="arc-muted">里: ${escapeHtml(r.innerAttitude || '-')}</div>
-                    </td>
-                    <td>
-                      <div class="arc-muted">心结: ${(r.openKnots || []).map(k => escapeHtml(k.desc)).join('；') || '无'}</div>
-                      <button class="arc-btn arc-rel-lock" data-id="${escapeHtml(r.id)}">${r.userLocked ? '🔓解锁' : '🔒锁定'}</button>
-                    </td>
-                  </tr>
-                `).join('') || '<tr><td colspan="4" class="arc-muted" style="text-align:center;">暂无有向关系边</td></tr>'}
-              </tbody>
-            </table>
+        const viewSwitchBar = `
+          <div class="arc-toolbar" style="margin-bottom:10px;">
+            <button class="arc-btn ${peersViewMode === 'graph' ? 'primary' : ''}" id="arc-peers-mode-graph">🕸️ 关系图谱</button>
+            <button class="arc-btn ${peersViewMode === 'list' ? 'primary' : ''}" id="arc-peers-mode-list">📋 列表表格视图</button>
+            ${peersViewMode === 'graph' ? `
+              <input class="arc-input" id="arc-graph-search" style="flex:1;min-width:180px;" placeholder="输入人名、别名、阵营、身份搜索..." value="${escapeHtml(graphSearchQuery)}"/>
+              <button class="arc-btn" id="arc-graph-center-user">🎯 回到主角</button>
+              <button class="arc-btn" id="arc-graph-reset-zoom">🔄 重置缩放</button>
+            ` : ''}
           </div>
         `;
+
+        if (peersViewMode === 'graph') {
+          const graph = buildRelationGraphView({
+            ledger,
+            selectedPeerId: graphSelectedPeerId,
+            searchQuery: graphSearchQuery,
+            activeFactionFilter: graphFactionFilter,
+          });
+          graphSelectedPeerId = graph.centerId;
+
+          const focusPeer = graphSelectedPeerId === 'user' ? null : ledger.peers?.[graphSelectedPeerId];
+          const allRels = Array.isArray(ledger.relations) ? ledger.relations : [];
+          const outRels = allRels.filter(r => r.fromId === graphSelectedPeerId);
+          const inRels = allRels.filter(r => r.toId === graphSelectedPeerId);
+
+          const renderDirRelCard = (r, isOutgoing) => {
+            const otherId = isOutgoing ? r.toId : r.fromId;
+            const openKnots = (r.openKnots || []).filter(k => (k?.status || 'open') === 'open');
+            const secrets = Array.isArray(r.secretsWithheld) ? r.secretsWithheld : [];
+            return `
+              <div class="arc-rel-dir-card ${openKnots.length > 0 ? 'has-knot' : ''}">
+                <div class="arc-toolbar" style="margin-bottom:6px;">
+                  <button class="arc-btn arc-graph-jump" data-peer-id="${escapeHtml(otherId)}" style="padding:2px 8px;font-size:12px;">
+                    ${isOutgoing ? `➔ ${escapeHtml(peerNameOf(otherId))}` : `${escapeHtml(peerNameOf(otherId))} ➔`}
+                  </button>
+                  <input class="arc-input arc-rel-label" data-id="${escapeHtml(r.id)}" style="flex:1;min-width:110px;" placeholder="关系标签" value="${escapeHtml(r.label || '')}"/>
+                  <button class="arc-btn arc-rel-lock" data-id="${escapeHtml(r.id)}" style="padding:2px 8px;font-size:11px;">${r.userLocked ? '🔓解锁' : '🔒P0锁'}</button>
+                </div>
+                <div class="arc-grid-2" style="gap:6px;">
+                  <input class="arc-input arc-rel-surface" data-id="${escapeHtml(r.id)}" placeholder="表面态度 (surfaceAttitude)" value="${escapeHtml(r.surfaceAttitude || '')}"/>
+                  <input class="arc-input arc-rel-inner" data-id="${escapeHtml(r.id)}" placeholder="内心真实态度 (innerAttitude)" value="${escapeHtml(r.innerAttitude || '')}"/>
+                </div>
+                ${openKnots.length > 0 ? `<div class="arc-muted" style="color:#fecaca;margin-top:4px;">🔥 未解心结: ${openKnots.map(k => escapeHtml(k.desc)).join('；')}</div>` : ''}
+                ${secrets.length > 0 ? `<div class="arc-muted" style="color:#ddd6fe;margin-top:4px;">🤫 隐瞒秘密: ${secrets.map(s => escapeHtml(typeof s === 'string' ? s : s.desc || '')).join('；')}</div>` : ''}
+              </div>
+            `;
+          };
+
+          body.innerHTML = `
+            ${viewSwitchBar}
+            <div class="arc-card">
+              <div class="arc-graph-legend">
+                <span class="arc-legend-pill ${graphFactionFilter === 'ALL' ? 'active' : ''}" data-faction="ALL">全部 (${graph.nodeCount})</span>
+                ${graph.legendItems.map(item => `
+                  <span class="arc-legend-pill ${graphFactionFilter === item.key ? 'active' : ''}" data-faction="${escapeHtml(item.key)}">
+                    <span class="arc-legend-dot" style="background:${item.color};"></span>
+                    ${escapeHtml(item.label)}
+                  </span>
+                `).join('')}
+              </div>
+              <div class="arc-graph-stage" id="arc-graph-stage">
+                ${graph.svgHtml}
+                <div class="arc-graph-hint">点击节点聚焦并查看有向关系 · 滚轮缩放 · 拖拽平移（红线=心结 · 紫虚线=隐瞒秘密）</div>
+              </div>
+            </div>
+
+            <div class="arc-card">
+              <div class="arc-card-title">
+                <span>👤 当前聚焦：${escapeHtml(peerNameOf(graphSelectedPeerId))}</span>
+                <button class="arc-btn primary" id="arc-graph-add-rel">＋ 新增从 TA 出发的有向关系</button>
+              </div>
+              ${focusPeer ? renderPeerCard(focusPeer) : '<div class="arc-muted" style="margin-bottom:8px;">当前聚焦为主角 (user)，点击图中任意人物节点可切换中心并查看/编辑其心智档案与双向态度。</div>'}
+              <div class="arc-grid-2" style="margin-top:10px;">
+                <div>
+                  <div style="font-weight:600;margin-bottom:6px;font-size:12.5px;">➡️ ${escapeHtml(peerNameOf(graphSelectedPeerId))} 对他人的态度（出边 · ${outRels.length}）</div>
+                  ${outRels.map(r => renderDirRelCard(r, true)).join('') || '<div class="arc-muted">暂无出边关系</div>'}
+                </div>
+                <div>
+                  <div style="font-weight:600;margin-bottom:6px;font-size:12.5px;">⬅️ 他人对 ${escapeHtml(peerNameOf(graphSelectedPeerId))} 的态度（入边 · ${inRels.length}）</div>
+                  ${inRels.map(r => renderDirRelCard(r, false)).join('') || '<div class="arc-muted">暂无入边关系</div>'}
+                </div>
+              </div>
+            </div>
+          `;
+        } else {
+          const peerSectionsHtml = [
+            ...activeTiers.map(tier => {
+              const list = activePeers.filter(p => (p.tier || 'recurring') === tier);
+              if (list.length === 0) return '';
+              return `
+                <div class="arc-card">
+                  <div class="arc-card-title"><span>人物分层：${tier.toUpperCase()} (${list.length})</span></div>
+                  ${list.map(renderPeerCard).join('')}
+                </div>
+              `;
+            }),
+            dormantPeers.length > 0 ? `
+              <div class="arc-card">
+                <div class="arc-card-title"><span>休眠人物：DORMANT (${dormantPeers.length})</span></div>
+                ${dormantPeers.map(renderPeerCard).join('')}
+              </div>
+            ` : '',
+            deceasedPeers.length > 0 ? `
+              <div class="arc-card">
+                <div class="arc-card-title"><span>已故人物：DECEASED (${deceasedPeers.length})</span></div>
+                ${deceasedPeers.map(renderPeerCard).join('')}
+              </div>
+            ` : '',
+          ].filter(Boolean).join('');
+
+          body.innerHTML = `
+            ${viewSwitchBar}
+            <div class="arc-card">
+              <div class="arc-card-title"><span>🔀 一键合并别名角色 (Peer Alias Merge)</span></div>
+              <div class="arc-toolbar">
+                <select class="arc-select" id="arc-merge-src">
+                  <option value="">选择被合并角色...</option>
+                  ${peersArr.map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(p.id)})</option>`).join('')}
+                </select>
+                <span>➔ 合并入</span>
+                <select class="arc-select" id="arc-merge-dst">
+                  <option value="">选择目标主角色...</option>
+                  ${peersArr.map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(p.id)})</option>`).join('')}
+                </select>
+                <button class="arc-btn primary" id="arc-do-merge-peer">确认合并</button>
+              </div>
+            </div>
+
+            ${peerSectionsHtml || '<div class="arc-card arc-muted">暂无人物档案。</div>'}
+
+            <div class="arc-card">
+              <div class="arc-card-title"><span>🕸️ 有向关系网 (User↔NPC & NPC↔NPC · ${(ledger.relations || []).length})</span></div>
+              <table class="arc-table">
+                <thead><tr><th>有向边</th><th>关系标签</th><th>表层 / 内心态度</th><th>心结 / 锁定</th></tr></thead>
+                <tbody>
+                  ${(ledger.relations || []).map(r => `
+                    <tr>
+                      <td><strong>${escapeHtml(peerNameOf(r.fromId))} ➔ ${escapeHtml(peerNameOf(r.toId))}</strong></td>
+                      <td><input class="arc-input arc-rel-label" data-id="${escapeHtml(r.id)}" value="${escapeHtml(r.label || '')}"/></td>
+                      <td>
+                        <div class="arc-muted">表: ${escapeHtml(r.surfaceAttitude || '-')}</div>
+                        <div class="arc-muted">里: ${escapeHtml(r.innerAttitude || '-')}</div>
+                      </td>
+                      <td>
+                        <div class="arc-muted">心结: ${(r.openKnots || []).map(k => escapeHtml(k.desc)).join('；') || '无'}</div>
+                        <button class="arc-btn arc-rel-lock" data-id="${escapeHtml(r.id)}">${r.userLocked ? '🔓解锁' : '🔒锁定'}</button>
+                      </td>
+                    </tr>
+                  `).join('') || '<tr><td colspan="4" class="arc-muted" style="text-align:center;">暂无有向关系边</td></tr>'}
+                </tbody>
+              </table>
+            </div>
+          `;
+        }
       } else if (activeTab === 'threads') {
         const statuses = ['open', 'armed', 'dormant', 'resolved', 'dropped'];
         body.innerHTML = `
@@ -2536,6 +2637,164 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       });
 
       // Tab 3 handlers
+      backdrop.querySelector('#arc-peers-mode-graph')?.addEventListener('click', () => {
+        peersViewMode = 'graph';
+        render();
+      });
+      backdrop.querySelector('#arc-peers-mode-list')?.addEventListener('click', () => {
+        peersViewMode = 'list';
+        render();
+      });
+      backdrop.querySelector('#arc-graph-search')?.addEventListener('input', e => {
+        graphSearchQuery = e.target.value;
+        render();
+        const el = backdrop.querySelector('#arc-graph-search');
+        if (el) {
+          el.focus();
+          el.setSelectionRange?.(el.value.length, el.value.length);
+        }
+      });
+      backdrop.querySelector('#arc-graph-center-user')?.addEventListener('click', () => {
+        graphSelectedPeerId = 'user';
+        graphZoom = 1;
+        graphPanX = 0;
+        graphPanY = 0;
+        render();
+      });
+      backdrop.querySelector('#arc-graph-reset-zoom')?.addEventListener('click', () => {
+        graphZoom = 1;
+        graphPanX = 0;
+        graphPanY = 0;
+        const vp = backdrop.querySelector('#arc-rel-viewport');
+        if (vp) vp.setAttribute('transform', 'translate(0, 0) scale(1)');
+      });
+      backdrop.querySelectorAll('.arc-legend-pill').forEach(pill => {
+        pill.addEventListener('click', () => {
+          graphFactionFilter = pill.dataset.faction || 'ALL';
+          render();
+        });
+      });
+      backdrop.querySelectorAll('.arc-graph-node').forEach(nodeEl => {
+        nodeEl.addEventListener('click', e => {
+          e.stopPropagation();
+          const pid = nodeEl.dataset.peerId;
+          if (pid) {
+            graphSelectedPeerId = pid;
+            graphZoom = 1;
+            graphPanX = 0;
+            graphPanY = 0;
+            render();
+          }
+        });
+      });
+      backdrop.querySelectorAll('.arc-graph-jump').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const pid = btn.dataset.peerId;
+          if (pid) {
+            graphSelectedPeerId = pid;
+            graphZoom = 1;
+            graphPanX = 0;
+            graphPanY = 0;
+            render();
+          }
+        });
+      });
+      backdrop.querySelector('#arc-graph-add-rel')?.addEventListener('click', async () => {
+        const cur = controller.getActiveLedger();
+        if (!cur) return;
+        const target = prompt('请输入目标角色 ID 或名字（如 user 或 某角色名）：');
+        if (!target || !target.trim()) return;
+        const clean = target.trim();
+        let toId = clean;
+        if (clean !== 'user' && !cur.peers?.[clean]) {
+          const match = Object.values(cur.peers || {}).find(p => p && (p.name === clean || (p.aliases || []).includes(clean)));
+          if (match) toId = match.id;
+        }
+        const label = prompt('请输入关系标签（如：旧识、师徒、暗中戒备）：') || '关联';
+        cur.relations.push({
+          id: generateShortUid('rel_m'),
+          fromId: graphSelectedPeerId,
+          toId,
+          label: label.trim(),
+          surfaceAttitude: '',
+          innerAttitude: '',
+          emotionalArc: '',
+          openKnots: [],
+          secretsWithheld: [],
+          debtsAndPromises: [],
+          sharedHabits: [],
+          sourceFloor: null,
+          lockedFields: [],
+          userLocked: true,
+        });
+        cur.staticPrefixSnapshot = null;
+        await controller.saveActiveLedger({ immediate: true });
+        render();
+      });
+      backdrop.querySelectorAll('.arc-rel-surface').forEach(inp => {
+        inp.addEventListener('change', async () => {
+          const cur = controller.getActiveLedger();
+          if (cur) {
+            setEntityFieldLock(cur, 'relation', inp.dataset.id, 'surfaceAttitude', inp.value, { locked: true, sourceFloor: null });
+            cur.staticPrefixSnapshot = null;
+            await controller.saveActiveLedger({ immediate: false });
+          }
+        });
+      });
+      backdrop.querySelectorAll('.arc-rel-inner').forEach(inp => {
+        inp.addEventListener('change', async () => {
+          const cur = controller.getActiveLedger();
+          if (cur) {
+            setEntityFieldLock(cur, 'relation', inp.dataset.id, 'innerAttitude', inp.value, { locked: true, sourceFloor: null });
+            cur.staticPrefixSnapshot = null;
+            await controller.saveActiveLedger({ immediate: false });
+          }
+        });
+      });
+      const graphStage = backdrop.querySelector('#arc-graph-stage');
+      const graphVp = backdrop.querySelector('#arc-rel-viewport');
+      if (graphStage && graphVp) {
+        const applyTransform = () => {
+          graphVp.setAttribute('transform', `translate(${graphPanX.toFixed(1)}, ${graphPanY.toFixed(1)}) scale(${graphZoom.toFixed(3)})`);
+        };
+        applyTransform();
+        graphStage.addEventListener('wheel', e => {
+          e.preventDefault();
+          const factor = e.deltaY < 0 ? 1.12 : 0.89;
+          graphZoom = Math.min(2.6, Math.max(0.45, graphZoom * factor));
+          applyTransform();
+        }, { passive: false });
+        let panning = false;
+        let panStartX = 0;
+        let panStartY = 0;
+        let origPanX = 0;
+        let origPanY = 0;
+        graphStage.addEventListener('pointerdown', e => {
+          if (e.target.closest?.('.arc-graph-node')) return;
+          panning = true;
+          panStartX = e.clientX;
+          panStartY = e.clientY;
+          origPanX = graphPanX;
+          origPanY = graphPanY;
+          graphStage.classList.add('panning');
+          graphStage.setPointerCapture?.(e.pointerId);
+        });
+        graphStage.addEventListener('pointermove', e => {
+          if (!panning) return;
+          graphPanX = origPanX + (e.clientX - panStartX);
+          graphPanY = origPanY + (e.clientY - panStartY);
+          applyTransform();
+        });
+        const stopPan = e => {
+          if (!panning) return;
+          panning = false;
+          graphStage.classList.remove('panning');
+          try { graphStage.releasePointerCapture?.(e.pointerId); } catch {}
+        };
+        graphStage.addEventListener('pointerup', stopPan);
+        graphStage.addEventListener('pointercancel', stopPan);
+      }
+
       backdrop.querySelector('#arc-do-merge-peer')?.addEventListener('click', async () => {
         const src = backdrop.querySelector('#arc-merge-src')?.value;
         const dst = backdrop.querySelector('#arc-merge-dst')?.value;
