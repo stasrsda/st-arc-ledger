@@ -16,6 +16,7 @@ import {
 import {
   upsertCustomTableSchema,
   deleteCustomTableSchema,
+  upsertCustomTableRow,
 } from './ledger-store.js';
 import { generateShortUid } from './message-key.js';
 
@@ -263,8 +264,9 @@ export async function proposeCardSchemas({
 1. 根据角色卡设定、世界书摘要与用户补充需求，设计最适合本卡长期游玩追踪的自定义状态表（tables[]）。
 2. 严禁重复追踪已在 skippedMvuFields 中列出的 MVU 变量字段！若某数值已由 MVU 管理，不要再为它建表或建列。
 3. 每张表必须拥有唯一 ASCII 标识 tableId（严格匹配 /^tbl_[a-zA-Z0-9_-]+$/）、非空 columns[]，以及存在于 columns[].key 中的 primaryKey。
-4. 可按需在 disableBuiltins 中列出本卡不需要的内置模块（如 "items" / "factions" / "locations"）。
-5. 可按需在 initialSeeds 中完整提供角色卡与世界书明确已存在的初始 peers、locations、factions 以及已知人物之间的有向关系边 relations（含 user↔NPC 与 NPC↔NPC），确保 JSON 完整闭合。`;
+4. 若用户要求为新建自定义表补齐初始数据行，请务必在对应表对象的 initialRows[]（或 initialSeeds.tableRows[tableId]）中按 columns[].key 填入从角色卡/世界书提炼的初始行。
+5. 可按需在 disableBuiltins 中列出本卡不需要的内置模块（如 "items" / "factions" / "locations"）。
+6. 可按需在 initialSeeds 中完整提供角色卡与世界书明确已存在的初始 peers、locations、factions 以及已知人物之间的有向关系边 relations（含 user↔NPC 与 NPC↔NPC），确保 JSON 完整闭合。`;
 
   const userPrompt = JSON.stringify({
     characterCard: cardDigest,
@@ -282,6 +284,9 @@ export async function proposeCardSchemas({
             { key: 'id', label: '编号', type: 'string', required: true },
             { key: 'status', label: '状态', type: 'enum', required: false },
           ],
+          initialRows: [
+            { id: '示例主键', status: '从世界书提炼的初始值' },
+          ],
           updateRule: '何时新增或更新行',
           injectInPrefix: true,
           maxRowsInPrefix: 20,
@@ -293,6 +298,7 @@ export async function proposeCardSchemas({
         locations: [{ id: 'loc_example', name: '地点名', status: '当前状态', description: '简介' }],
         factions: [{ id: 'fac_example', name: '势力名', stance: '立场', description: '简介' }],
         relations: [{ fromId: 'peer_example', toId: 'user', label: '关系称谓（如义兄妹/未婚夫妻/上下属）', surfaceAttitude: '表面态度', innerAttitude: '内心真实态度' }],
+        tableRows: { tbl_example: [{ id: '示例主键', status: '初始值' }] },
       },
     },
   });
@@ -301,7 +307,7 @@ export async function proposeCardSchemas({
     role: 'schema_bootstrap',
     systemPrompt,
     userPrompt,
-    apiConfig,
+    apiConfig: { ...(apiConfig || {}), maxRetries: apiConfig?.maxRetries ?? 0 },
     signal,
     returnRawChoice: true,
   });
@@ -326,6 +332,25 @@ export async function proposeCardSchemas({
   const rawSeeds = parsed.initialSeeds && typeof parsed.initialSeeds === 'object' ? parsed.initialSeeds : {};
   const filterPlainObjects = arr => (Array.isArray(arr) ? arr.filter(x => x && typeof x === 'object' && !Array.isArray(x)) : []);
 
+  // Collect initialRows attached to tables[] or initialSeeds.tableRows
+  const tableRows = {};
+  if (rawSeeds.tableRows && typeof rawSeeds.tableRows === 'object') {
+    for (const [tid, rows] of Object.entries(rawSeeds.tableRows)) {
+      const clean = filterPlainObjects(rows);
+      if (clean.length > 0) tableRows[tid] = clean;
+    }
+  }
+  if (Array.isArray(parsed.tables)) {
+    parsed.tables.forEach((rawT, idx) => {
+      const norm = tables[idx];
+      if (!norm || !rawT || typeof rawT !== 'object') return;
+      const inlineRows = filterPlainObjects(rawT.initialRows ?? rawT.rows);
+      if (inlineRows.length > 0) {
+        tableRows[norm.tableId] = [...(tableRows[norm.tableId] || []), ...inlineRows];
+      }
+    });
+  }
+
   return {
     tables,
     disableBuiltins,
@@ -334,6 +359,7 @@ export async function proposeCardSchemas({
       locations: filterPlainObjects(rawSeeds.locations),
       factions: filterPlainObjects(rawSeeds.factions),
       relations: filterPlainObjects(rawSeeds.relations),
+      tableRows,
     },
     skippedMvuFields,
   };
@@ -574,6 +600,34 @@ export function applySchemaProposal(ledger, proposal, { mode = 'append', selecte
     }
   }
 
+  // 5. Seed initial rows for custom tables (both from initialSeeds.tableRows and inline tables[].initialRows)
+  const tableRowMap = new Map();
+  if (seeds.tableRows && typeof seeds.tableRows === 'object') {
+    for (const [tid, rows] of Object.entries(seeds.tableRows)) {
+      if (Array.isArray(rows) && rows.length > 0) {
+        tableRowMap.set(tid, [...rows]);
+      }
+    }
+  }
+  for (let i = 0; i < filteredRawTables.length; i++) {
+    const rawT = filteredRawTables[i];
+    const normT = normalizedTables[i];
+    if (!rawT || !normT) continue;
+    const inlineRows = Array.isArray(rawT.initialRows) ? rawT.initialRows : (Array.isArray(rawT.rows) ? rawT.rows : []);
+    if (inlineRows.length > 0) {
+      tableRowMap.set(normT.tableId, [...(tableRowMap.get(normT.tableId) || []), ...inlineRows]);
+    }
+  }
+  for (const [tid, rows] of tableRowMap.entries()) {
+    if (!ledger.customTables[tid]) continue;
+    for (const row of rows) {
+      if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+      if (upsertCustomTableRow(ledger, tid, row, { sourceFloor: null, fromUser: false })) {
+        seededCount++;
+      }
+    }
+  }
+
   ledger.staticPrefixSnapshot = null;
   ledger.updatedAt = Date.now();
 
@@ -762,4 +816,65 @@ export function syncWorldbookAliasesToPeers(ledger, worldInfoEntries = []) {
     }
   }
   return added;
+}
+
+/**
+ * Seeds initial rows for an existing custom table in 1 single LLM call using card + worldbook + peers.
+ */
+export async function seedCustomTableRows({
+  ledger,
+  tableId,
+  characterCard,
+  worldInfoEntries = [],
+  apiConfig,
+  signal,
+} = {}) {
+  const table = ledger?.customTables?.[tableId];
+  if (!table?.schema) throw new Error(`自定义表不存在: ${tableId}`);
+  const peers = Object.values(ledger?.peers || {})
+    .filter(p => p && p.status !== 'merged')
+    .map(p => ({ id: p.id, name: p.name, aliases: p.aliases || [], tier: p.tier, summary: p.summary || '' }));
+  const worldbookDigest = buildWorldbookDigest(worldInfoEntries, MAX_WORLDBOOK_DIGEST_CHARS);
+  const cardDigest = buildCharacterCardDigest(characterCard);
+
+  const systemPrompt = `你是 ArcLedger v2 的「自定义表初始数据补齐助手」。请仅输出合法 JSON，严禁额外解释或文学八股。
+任务：根据角色卡、世界书摘要和已有角色列表，为指定自定义表补齐初始数据行。
+规则：
+1. 每行必须严格使用 schema.columns[].key 作为字段名，且必须包含主键 schema.primaryKey。
+2. 忠实从世界书与角色卡提取已有信息；世界书未写明的字段（如未知生辰/年龄）填「未明」或「初始状态」，严禁凭空编造。
+3. 输出格式：{ "rows": [ { "<colKey>": "值", ... } ] }。`;
+
+  const userPrompt = JSON.stringify({
+    schema: table.schema,
+    existingRows: table.rows || [],
+    peers,
+    characterCard: cardDigest,
+    worldbookDigest,
+  });
+
+  const choice = await callSecondaryLLM({
+    role: 'schema_bootstrap',
+    systemPrompt,
+    userPrompt,
+    apiConfig: { ...(apiConfig || {}), maxRetries: apiConfig?.maxRetries ?? 0 },
+    signal,
+    returnRawChoice: true,
+  });
+  const refusal = detectSafetyRefusal(choice.content);
+  if (refusal.refused) {
+    throw new Error(`LLM safety refusal during table row seeding (${refusal.matchedPattern})`);
+  }
+  const parsed = parseRobustJson(choice.content);
+  const rows = Array.isArray(parsed?.rows) ? parsed.rows.filter(r => r && typeof r === 'object' && !Array.isArray(r)) : [];
+  let added = 0;
+  for (const row of rows) {
+    if (upsertCustomTableRow(ledger, tableId, row, { sourceFloor: null, fromUser: false })) {
+      added++;
+    }
+  }
+  if (added > 0) {
+    ledger.staticPrefixSnapshot = null;
+    ledger.updatedAt = Date.now();
+  }
+  return { added, total: (table.rows || []).length };
 }

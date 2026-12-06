@@ -30,6 +30,7 @@ import {
   importTableTemplates,
   inferPeerRelations,
   syncWorldbookAliasesToPeers,
+  seedCustomTableRows,
 } from './src/schema-bootstrap.js';
 import { runObserverBatch, runDialecticReflector } from './src/write-agents.js';
 import {
@@ -334,6 +335,7 @@ export function createArcLedgerController({
     }
     return {
       ...base,
+      maxRetries: base?.maxRetries ?? 0,
       ...(fetchImpl ? { fetchImpl } : {}),
     };
   }
@@ -1377,6 +1379,23 @@ export function createArcLedgerController({
     return { added: Math.max(0, after - before), total: after, aliasesAdded };
   }
 
+  async function seedTableInitialRows(tableId) {
+    const ctx = getContext();
+    if (!activeLedger) return { added: 0, total: 0 };
+    const charObj = ctx?.characters?.[ctx?.characterId] || { name: ctx?.name2 || '角色', description: '' };
+    const worldInfoEntries = await collectBoundWorldbookEntries(ctx);
+    const res = await seedCustomTableRows({
+      ledger: activeLedger,
+      tableId,
+      characterCard: charObj,
+      worldInfoEntries,
+      apiConfig: getEffectiveApiConfig('write'),
+    });
+    await persistLedger(activeLedger, { immediate: true });
+    emitStatusChange();
+    return res;
+  }
+
   async function confirmSchemaProposal(proposal, options = {}) {
     if (!activeLedger) {
       activeLedger = createEmptyLedger({ boundChatId: getContext()?.chatId || '' });
@@ -1640,6 +1659,7 @@ export function createArcLedgerController({
     refreshStaticPrefix,
     runCardSchemaBootstrap,
     inferMissingRelations,
+    seedTableInitialRows,
     confirmSchemaProposal,
     abortCurrentRecall,
     resolveConflict,
@@ -2560,6 +2580,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               <div class="arc-card-title">
                 <span>📋 ${escapeHtml(schema.name || tid)} <span class="arc-tag muted">${escapeHtml(tid)}</span></span>
                 <div style="display:flex;gap:6px;">
+                  <button class="arc-btn primary arc-tbl-ai-seed" data-tid="${escapeHtml(tid)}">✨ AI 补齐初始行</button>
                   <button class="arc-btn arc-tbl-add-col" data-tid="${escapeHtml(tid)}">＋ 加一列</button>
                   <button class="arc-btn arc-tbl-add-row" data-tid="${escapeHtml(tid)}">＋ 加一行</button>
                   <button class="arc-btn danger arc-tbl-del" data-tid="${escapeHtml(tid)}">删除表</button>
@@ -3429,6 +3450,22 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           schemaWizardStatus = `❌ 导入失败: ${err.message}`;
         }
         render();
+      });
+      backdrop.querySelectorAll('.arc-tbl-ai-seed').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const orig = btn.textContent;
+          btn.disabled = true;
+          btn.textContent = '⏳ AI 补齐中...';
+          try {
+            const res = await controller.seedTableInitialRows(btn.dataset.tid);
+            alert(`已为该表补齐 ${res.added} 行初始数据（当前共 ${res.total} 行）。`);
+            render();
+          } catch (err) {
+            alert(`补齐失败: ${err.message}`);
+            btn.disabled = false;
+            btn.textContent = orig;
+          }
+        });
       });
       backdrop.querySelectorAll('.arc-tbl-add-col').forEach(btn => {
         btn.addEventListener('click', async () => {
