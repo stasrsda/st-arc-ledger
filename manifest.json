@@ -6,7 +6,7 @@
   "js": "index.js",
   "css": "style.css",
   "author": "ArcLedger Team",
-  "version": "2.0.0-alpha.1",
+  "version": "0.1测试版",
   "homePage": "https://github.com/stasrsda/st-arc-ledger",
   "generate_interceptor": "arcLedgerGenerateInterceptor"
 }

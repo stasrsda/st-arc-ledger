@@ -1944,7 +1944,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       status.sleeping ? 'sleeping' : (status.state === 'busy' ? 'busy' : (status.state === 'error' ? 'error' : '')),
       isDragging ? 'dragging' : '',
     ].filter(Boolean).join(' ');
-    const fullLabel = `弧光账本 v2 · ${status.label || '就绪'}`;
+    const fullLabel = `弧光账本 0.1测试版 · ${status.label || '就绪'}`;
     el.title = `${fullLabel}（单击打开工作台，拖动可移动位置）`;
     const textSpan = el.querySelector('.arc-badge-text');
     if (textSpan) {
@@ -2179,7 +2179,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           <div class="arc-modal-header">
             <div class="arc-modal-title">
               <img class="arc-header-emblem" src="${escapeHtml(emblemUrl)}" alt="弧光账本"/>
-              <span>弧光账本 · ArcLedger v2.0</span>
+              <span>弧光账本 · ArcLedger 0.1测试版</span>
               <span class="arc-tag ok">水位 #${ledger.lastArchivedFloor}</span>
               <span class="arc-tag">观察 ${ledger.observations.length}</span>
               <span class="arc-tag">人物 ${peersArr.length}</span>
@@ -4124,8 +4124,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     const badge = document.createElement('div');
     badge.id = 'arc-ledger-topbar-badge';
-    badge.title = '弧光账本 v2 · 就绪（单击打开工作台，拖动可移动位置）';
-    badge.innerHTML = `<span class="arc-orb-label">弧</span><span class="arc-dot"></span><span class="arc-badge-text">弧光账本 v2 · 就绪</span>`;
+    badge.title = '弧光账本 0.1测试版 · 就绪（单击打开工作台，拖动可移动位置）';
+    badge.innerHTML = `<span class="arc-orb-label">弧</span><span class="arc-dot"></span><span class="arc-badge-text">弧光账本 0.1测试版 · 就绪</span>`;
 
     const clampPos = (left, top) => {
       const maxL = Math.max(MARGIN, window.innerWidth - ORB_SIZE - MARGIN);
