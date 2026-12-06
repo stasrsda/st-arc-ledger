@@ -463,6 +463,10 @@ async function readOpenAISseResponse(res) {
     } catch {
       return;
     }
+    if (chunk?.error) {
+      const errMsg = typeof chunk.error === 'string' ? chunk.error : (chunk.error.message || JSON.stringify(chunk.error));
+      throw new Error(`SSE error: ${errMsg}`);
+    }
     if (chunk?.usage && typeof chunk.usage === 'object') {
       usage = chunk.usage;
     }
@@ -619,9 +623,7 @@ export async function callSecondaryLLM({
         if (apiConfig.apiKey) headers.Authorization = `Bearer ${apiConfig.apiKey}`;
 
         const modelName = apiConfig.model || 'gpt-4o-mini';
-        const useStream =
-          apiConfig.stream === true ||
-          (apiConfig.stream !== false && /抗截断|stream/i.test(modelName));
+        const useStream = apiConfig.stream === true;
 
         const requestBody = {
           model: modelName,

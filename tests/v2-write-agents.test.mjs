@@ -349,7 +349,7 @@ describe('Observer (Review Focus #3a & Ruling 5)', () => {
     assert.ok(ledger.observations.some(o => o.fact.includes('白景昭安抚母亲')));
   });
 
-  it('auto-enables SSE streaming for 抗截断 models and parses streamed OpenAI chunks cleanly', async () => {
+  it('parses streamed OpenAI SSE chunks cleanly when stream: true is enabled', async () => {
     const ledger = createEmptyLedger({ ledgerId: 'lg_sse', boundChatId: 'chat_sse' });
     const chat = [
       { name: 'User', is_user: true, mes: '我在西市买了一袋生石灰。' },
@@ -368,6 +368,7 @@ describe('Observer (Review Focus #3a & Ruling 5)', () => {
       baseUrl: 'https://mock-gcli.local/v1',
       apiKey: 'sk-sse',
       model: '抗截断-pg-gemini-4-argon',
+      stream: true,
       maxRetries: 0,
       fetchImpl: async (_url, opts) => {
         capturedBody = JSON.parse(opts.body);

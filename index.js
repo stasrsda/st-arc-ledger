@@ -1386,16 +1386,25 @@ export function createArcLedgerController({
     if (!activeLedger) return { added: 0, total: 0 };
     const charObj = ctx?.characters?.[ctx?.characterId] || { name: ctx?.name2 || '角色', description: '' };
     const worldInfoEntries = await collectBoundWorldbookEntries(ctx);
-    const res = await seedCustomTableRows({
-      ledger: activeLedger,
-      tableId,
-      characterCard: charObj,
-      worldInfoEntries,
-      apiConfig: getEffectiveApiConfig('write'),
-    });
-    await persistLedger(activeLedger, { immediate: true });
-    emitStatusChange();
-    return res;
+    try {
+      const res = await seedCustomTableRows({
+        ledger: activeLedger,
+        tableId,
+        characterCard: charObj,
+        worldInfoEntries,
+        apiConfig: getEffectiveApiConfig('write'),
+      });
+      await persistLedger(activeLedger, { immediate: true });
+      emitStatusChange();
+      return res;
+    } catch (err) {
+      recordVisibleError({
+        slot: 'table_seed',
+        category: 'error',
+        message: err?.message || String(err),
+      });
+      throw err;
+    }
   }
 
   async function confirmSchemaProposal(proposal, options = {}) {
@@ -3458,14 +3467,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           const orig = btn.textContent;
           btn.disabled = true;
           btn.textContent = '⏳ AI 补齐中...';
+          schemaWizardStatus = `⏳ 正在为 ${btn.dataset.tid} 补齐初始数据行...`;
           try {
             const res = await controller.seedTableInitialRows(btn.dataset.tid);
-            alert(`已为该表补齐 ${res.added} 行初始数据（当前共 ${res.total} 行）。`);
+            schemaWizardStatus = `✅ 已为 ${btn.dataset.tid} 补齐 ${res.added} 行初始数据（当前共 ${res.total} 行）。`;
             render();
           } catch (err) {
-            alert(`补齐失败: ${err.message}`);
+            schemaWizardStatus = `❌ 补齐失败: ${err.message}`;
             btn.disabled = false;
             btn.textContent = orig;
+            render();
           }
         });
       });
