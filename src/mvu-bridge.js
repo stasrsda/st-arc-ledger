@@ -80,9 +80,73 @@ export function extractStatDataFromMessage(message, swipeIdOverride = undefined)
 }
 
 /**
- * Probes all 3 signal channels to detect whether the active card/chat uses MVU.
+ * Extracts MVU script definitions & schema keys from character card's 酒馆助手角色脚本栏
+ * (`data.extensions.tavern_helper.scripts`).
  */
-export async function detectMVUEnvironment({ chat = [], chatMetadata = {}, worldInfoEntries = [], globalScope = globalThis } = {}) {
+export function extractMvuFromCharacterScripts(characterCard, maxDigestChars = 30000) {
+  const empty = { detected: false, schemaKeys: [], scriptDigest: '' };
+  if (!characterCard || typeof characterCard !== 'object') return empty;
+  const ext = characterCard.data?.extensions || characterCard.extensions || {};
+  const th = ext.tavern_helper || ext.TavernHelper;
+  if (!th || typeof th !== 'object') return empty;
+
+  let scripts = [];
+  if (Array.isArray(th.scripts)) {
+    scripts = th.scripts;
+  } else if (Array.isArray(th)) {
+    // Support tuple-encoded tavern_helper arrays: [["scripts", [...]], ...]
+    const pair = th.find(item => Array.isArray(item) && item[0] === 'scripts' && Array.isArray(item[1]));
+    if (pair) scripts = pair[1];
+  }
+  if (scripts.length === 0) return empty;
+
+  let detected = false;
+  const keySet = new Set();
+  const digestParts = [];
+  let digestLen = 0;
+
+  for (const s of scripts) {
+    if (!s || typeof s !== 'object' || s.enabled === false) continue;
+    const name = String(s.name || '').trim();
+    const content = String(s.content || '').trim();
+    if (!name && !content) continue;
+    const isMvu =
+      /mvu|变量结构|变量定义|变量schema|stat_data/i.test(name) ||
+      /MagVarUpdate|registerMvuSchema|registerVariableSchema|mvu_zod|stat_data/i.test(content);
+    if (!isMvu) continue;
+    detected = true;
+
+    // Extract Zod / object field keys from inline schema definitions (e.g. `世界状态: z.object({`, `时间: z.string()`)
+    const propRegex = /(?:^|[\n,{])\s*(['"`]?)([\u4e00-\u9fffA-Za-z_][\u4e00-\u9fffA-Za-z0-9_-]{0,30})\1\s*:\s*(?:z\.|coerce\.|object|record|array|string|number|boolean|enum)/gm;
+    let m;
+    while ((m = propRegex.exec(content)) !== null) {
+      const k = m[2];
+      if (k && !['type', 'name', 'value', 'default', 'prefault', 'description', 'transform'].includes(k)) {
+        keySet.add(k);
+      }
+    }
+
+    if (digestLen < maxDigestChars && content.length > 0) {
+      const block = `[角色脚本: ${name || '未命名'}]\n${content}`;
+      const remaining = maxDigestChars - digestLen;
+      digestParts.push(block.length <= remaining ? block : block.slice(0, remaining));
+      digestLen += Math.min(block.length, remaining);
+    }
+  }
+
+  return {
+    detected,
+    schemaKeys: Array.from(keySet),
+    scriptDigest: digestParts.join('\n---\n'),
+  };
+}
+
+/**
+ * Probes all signal channels (runtime TavernHelper, message variables, chatMetadata,
+ * World Info [InitVar], character card 酒馆助手角色脚本栏, and <UpdateVariable>)
+ * to detect whether the active card/chat uses MVU.
+ */
+export async function detectMVUEnvironment({ chat = [], chatMetadata = {}, worldInfoEntries = [], characterCard = null, globalScope = globalThis } = {}) {
   let latestStatData = null;
   let source = null;
 
@@ -154,12 +218,23 @@ export async function detectMVUEnvironment({ chat = [], chatMetadata = {}, world
     return typeof txt === 'string' && txt.includes('<UpdateVariable>');
   });
 
-  const detected = Boolean(latestStatData || hasInitVarLore || hasUpdateTag);
+  // 6. Character card 酒馆助手角色脚本栏 (data.extensions.tavern_helper.scripts)
+  const charScriptMvu = extractMvuFromCharacterScripts(characterCard);
+
+  const detected = Boolean(latestStatData || hasInitVarLore || hasUpdateTag || charScriptMvu.detected);
   return {
     detected,
-    source: source || (hasInitVarLore ? 'worldInfo.[InitVar]' : hasUpdateTag ? 'message.<UpdateVariable>' : null),
+    source: source || (
+      hasInitVarLore
+        ? 'worldInfo.[InitVar]'
+        : charScriptMvu.detected
+          ? 'characterCard.tavern_helper.scripts'
+          : (hasUpdateTag ? 'message.<UpdateVariable>' : null)
+    ),
     statData: latestStatData,
     hasInitVarLore,
+    scriptSchemaKeys: charScriptMvu.schemaKeys,
+    scriptDigest: charScriptMvu.scriptDigest,
   };
 }
 

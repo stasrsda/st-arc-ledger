@@ -7,7 +7,7 @@
  * Pure Vanilla ES Module (zero build step, zero third-party dependencies).
  */
 
-import { detectMVUEnvironment } from './mvu-bridge.js';
+import { detectMVUEnvironment, extractMvuFromCharacterScripts } from './mvu-bridge.js';
 import {
   callSecondaryLLM,
   parseRobustJson,
@@ -305,15 +305,19 @@ export async function proposeCardSchemas({
   signal,
 } = {}) {
   let resolvedMvu = mvuResult;
-  if (!resolvedMvu && Array.isArray(worldInfoEntries) && worldInfoEntries.length > 0) {
-    resolvedMvu = await detectMVUEnvironment({ worldInfoEntries });
+  if (!resolvedMvu && ((Array.isArray(worldInfoEntries) && worldInfoEntries.length > 0) || characterCard)) {
+    resolvedMvu = await detectMVUEnvironment({ worldInfoEntries, characterCard });
   }
 
+  const charScriptMvu = extractMvuFromCharacterScripts(characterCard);
   const statSample = resolvedMvu?.statDataSample ?? resolvedMvu?.statData ?? null;
   const skippedMvuFields = dedupeStrings([
     ...(statSample ? flattenLeafKeys(statSample) : []),
     ...(Array.isArray(resolvedMvu?.trackedKeys) ? resolvedMvu.trackedKeys : []),
+    ...(Array.isArray(resolvedMvu?.scriptSchemaKeys) ? resolvedMvu.scriptSchemaKeys : []),
+    ...charScriptMvu.schemaKeys,
   ]);
+  const mvuScriptDigest = resolvedMvu?.scriptDigest || charScriptMvu.scriptDigest || '';
 
   const knownPeersList = existingPeers && typeof existingPeers === 'object'
     ? Object.values(existingPeers)
@@ -334,6 +338,7 @@ export async function proposeCardSchemas({
     characterCard: cardDigest,
     worldbookDigest,
     skippedMvuFields,
+    ...(mvuScriptDigest ? { mvuCharacterScripts: mvuScriptDigest } : {}),
     ...(knownPeersList.length > 0 ? { knownPeers: knownPeersList } : {}),
     ...(existingTableNames.length > 0 ? { existingTables: existingTableNames } : {}),
     userRequest: cleanUserRequest,

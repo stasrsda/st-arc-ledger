@@ -797,15 +797,20 @@ export function createArcLedgerController({
       chat: ctx.chat,
       chatMetadata: ctx.chatMetadata,
       worldInfoEntries,
+      characterCard: ctx.characters?.[ctx.characterId] || null,
     });
     const prevStat = lastMvuStatData || ledger.mvuMirror?.statData || null;
     const currStat = mvuEnv?.statData || null;
     const deltas = prevStat && currStat ? computeMvuDeltas(prevStat, currStat) : [];
     lastMvuStatData = currStat ? cloneObj(currStat) : null;
 
-    const trackedKeys = Array.isArray(mvuEnv?.trackedKeys) && mvuEnv.trackedKeys.length > 0
+    const baseTrackedKeys = Array.isArray(mvuEnv?.trackedKeys) && mvuEnv.trackedKeys.length > 0
       ? mvuEnv.trackedKeys
       : (currStat ? flattenStatDataKeys(currStat) : []);
+    const trackedKeys = Array.from(new Set([
+      ...baseTrackedKeys,
+      ...(Array.isArray(mvuEnv?.scriptSchemaKeys) ? mvuEnv.scriptSchemaKeys : []),
+    ]));
 
     ledger.mvuMirror = {
       detected: Boolean(mvuEnv?.detected),
@@ -1715,7 +1720,7 @@ export function createArcLedgerController({
     checks.push(`2. ConnectionManagerRequestService: ${ctx?.ConnectionManagerRequestService ? '✅ 可用' : 'ℹ️ 未启用（可使用独立直连）'}`);
     checks.push(`3. 原生 Function Calling (Mode 3): ${typeof ctx?.isToolCallingSupported === 'function' && ctx.isToolCallingSupported() && typeof ctx?.registerFunctionTool === 'function' ? '✅ 支持' : '⚠️ 当前未开启（将自动回退 Mode 2/1）'}`);
     const wbEntries = ctx ? await collectBoundWorldbookEntries(ctx) : [];
-    const mvu = ctx ? await detectMVUEnvironment({ chat: ctx.chat, chatMetadata: ctx.chatMetadata, worldInfoEntries: wbEntries }) : { detected: false };
+    const mvu = ctx ? await detectMVUEnvironment({ chat: ctx.chat, chatMetadata: ctx.chatMetadata, worldInfoEntries: wbEntries, characterCard: ctx.characters?.[ctx.characterId] || null }) : { detected: false };
     const topDomains = mvu.statData && typeof mvu.statData === 'object' ? Object.keys(mvu.statData).slice(0, 8).join(', ') : '';
     checks.push(`4. MVU 环境检测: ${mvu.detected ? `✅ 检测到 (${mvu.source}${topDomains ? ` · 顶层域: ${topDomains}` : ''})` : 'ℹ️ 未检测到（纯账本模式）'}`);
     const t0 = Date.now();
