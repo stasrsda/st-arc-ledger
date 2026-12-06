@@ -239,6 +239,8 @@ export async function proposeCardSchemas({
   characterCard,
   worldInfoEntries = [],
   mvuResult = null,
+  existingPeers = null,
+  existingTables = [],
   userRequest = '',
   apiConfig,
   signal,
@@ -257,6 +259,14 @@ export async function proposeCardSchemas({
   const worldbookDigest = buildWorldbookDigest(worldInfoEntries, MAX_WORLDBOOK_DIGEST_CHARS);
   const cardDigest = buildCharacterCardDigest(characterCard);
   const cleanUserRequest = String(userRequest || '').trim();
+  const knownPeersList = existingPeers && typeof existingPeers === 'object'
+    ? Object.values(existingPeers)
+        .filter(p => p && p.status !== 'merged')
+        .map(p => ({ id: p.id, name: p.name, aliases: p.aliases || [] }))
+    : [];
+  const existingTableNames = Array.isArray(existingTables)
+    ? existingTables.filter(Boolean).map(t => ({ tableId: t.tableId, name: t.name, primaryKey: t.primaryKey }))
+    : [];
 
   const systemPrompt = `你是 ArcLedger v2 角色扮演记忆系统的「卡片结构引导器 (Card Schema Bootstrapper)」。
 请仅输出合法 JSON 对象，禁止输出额外解释或文学描写。
@@ -264,14 +274,17 @@ export async function proposeCardSchemas({
 1. 根据角色卡设定、世界书摘要与用户补充需求，设计最适合本卡长期游玩追踪的自定义状态表（tables[]）。
 2. 严禁重复追踪已在 skippedMvuFields 中列出的 MVU 变量字段！若某数值已由 MVU 管理，不要再为它建表或建列。
 3. 每张表必须拥有唯一 ASCII 标识 tableId（严格匹配 /^tbl_[a-zA-Z0-9_-]+$/）、非空 columns[]，以及存在于 columns[].key 中的 primaryKey。
-4. 若用户要求为新建自定义表补齐初始数据行，请务必在对应表对象的 initialRows[]（或 initialSeeds.tableRows[tableId]）中按 columns[].key 填入从角色卡/世界书提炼的初始行。
-5. 可按需在 disableBuiltins 中列出本卡不需要的内置模块（如 "items" / "factions" / "locations"）。
-6. 可按需在 initialSeeds 中完整提供角色卡与世界书明确已存在的初始 peers、locations、factions 以及已知人物之间的有向关系边 relations（含 user↔NPC 与 NPC↔NPC），确保 JSON 完整闭合。`;
+4. 凡是以角色为主体的自定义表，第一列主键必须统一使用 key="peer_id"（label="人物标识"，严格映射到 knownPeers 中的 id，主角用 "user"），第二列使用 key="name"（label="姓名"），以便与人物关系网及 Observer 填表精确联动。
+5. 若用户要求为新建自定义表补齐初始数据行，请务必在对应表对象的 initialRows[]（或 initialSeeds.tableRows[tableId]）中按 columns[].key 填入从角色卡/世界书提炼的初始行。
+6. 可按需在 disableBuiltins 中列出本卡不需要的内置模块（如 "items" / "factions" / "locations"）。
+7. 可按需在 initialSeeds 中完整提供角色卡与世界书明确已存在的初始 peers、locations、factions 以及已知人物之间的有向关系边 relations（含 user↔NPC 与 NPC↔NPC），确保 JSON 完整闭合。`;
 
   const userPrompt = JSON.stringify({
     characterCard: cardDigest,
     worldbookDigest,
     skippedMvuFields,
+    ...(knownPeersList.length > 0 ? { knownPeers: knownPeersList } : {}),
+    ...(existingTableNames.length > 0 ? { existingTables: existingTableNames } : {}),
     userRequest: cleanUserRequest,
     requiredOutputSchema: {
       tables: [

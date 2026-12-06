@@ -1353,6 +1353,8 @@ export function createArcLedgerController({
       characterCard: charObj,
       worldInfoEntries,
       mvuResult,
+      existingPeers: activeLedger?.peers || null,
+      existingTables: Object.values(activeLedger?.customTables || {}).map(t => t?.schema).filter(Boolean),
       userRequest,
       apiConfig: getEffectiveApiConfig('write'),
     });
