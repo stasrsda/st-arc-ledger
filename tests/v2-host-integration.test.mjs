@@ -743,4 +743,55 @@ test('Reflector cheap-model routing: reflectorApiConfig routes Reflector separat
   assert.equal(calledUrls.filter(u => u.includes('main-quota.local')).length, 1, 'Main quota API must only be called once for Observer');
 });
 
+test('customPrompts overrides Observer and Reflector system prompts when configured', async () => {
+  const { ctx } = createMockSTContext();
+  const storageAdapter = createStorageAdapter({ fetchImpl: null, debounceMs: 0 });
+  const capturedSysPrompts = [];
+
+  const controller = createArcLedgerController({
+    getContext: () => ctx,
+    storageAdapter,
+    fetchImpl: async (url, opts) => {
+      const body = JSON.parse(opts.body);
+      capturedSysPrompts.push({ url: String(url), sys: body.messages?.[0]?.content || '' });
+      if (String(url).includes('refl')) {
+        return createJsonResponse({
+          choices: [{ message: { content: JSON.stringify({ peerId: 'p_su', status: 'no_new_anomaly' }) } }],
+        });
+      }
+      return createJsonResponse({
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              floors: [
+                { floor: 0, frame: 'present', peerSignals: [{ id: 'p_su', name: '苏清寒', tier: 'core' }], observations: [{ id: 'o_cp0', fact: '测试', knownBy: ['user', 'p_su'] }] },
+                { floor: 1, frame: 'present', observations: [] },
+                { floor: 2, frame: 'present', observations: [] },
+              ],
+            }),
+          },
+        }],
+      });
+    },
+  });
+
+  controller.updateSettings({
+    readMode: 'pure_wide_prefix',
+    reflectorInterval: 2,
+    apiConfig: { channel: 'direct', baseUrl: 'https://obs.local/v1', apiKey: 'k', model: 'm' },
+    reflectorApiConfig: { useSameAsObserver: false, channel: 'direct', baseUrl: 'https://refl.local/v1', apiKey: 'k', model: 'm' },
+    customPrompts: {
+      observer: 'CUSTOM_OBSERVER_PROMPT_TOKEN_XYZ',
+      reflector: 'CUSTOM_REFLECTOR_PROMPT_TOKEN_ABC',
+    },
+  });
+
+  await controller.onChatChanged();
+  await controller.runBackfill({ batchSize: 20 });
+
+  assert.ok(capturedSysPrompts.some(p => p.url.includes('obs.local') && p.sys === 'CUSTOM_OBSERVER_PROMPT_TOKEN_XYZ'));
+  assert.ok(capturedSysPrompts.some(p => p.url.includes('refl.local') && p.sys === 'CUSTOM_REFLECTOR_PROMPT_TOKEN_ABC'));
+});
+
+
 

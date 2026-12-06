@@ -31,15 +31,24 @@ import {
   inferPeerRelations,
   syncWorldbookAliasesToPeers,
   seedCustomTableRows,
+  DEFAULT_SCHEMA_BOOTSTRAP_PROMPT,
+  DEFAULT_RELATION_INFER_PROMPT,
+  DEFAULT_TABLE_SEED_PROMPT,
 } from './src/schema-bootstrap.js';
-import { runObserverBatch, runDialecticReflector } from './src/write-agents.js';
+import {
+  runObserverBatch,
+  runDialecticReflector,
+  buildObserverSystemPrompt,
+  buildReflectorSystemPrompt,
+  buildEpochCompactorSystemPrompt,
+} from './src/write-agents.js';
 import {
   BUDGET_PRESETS,
   getOrRefreshStaticPrefix,
   compileDynamicInjection,
 } from './src/compiler.js';
 import { createReadTools } from './src/read-tools.js';
-import { shouldRunSubagent, runMemorySubagent } from './src/subagent-runner.js';
+import { shouldRunSubagent, runMemorySubagent, buildSubagentSystemPrompt } from './src/subagent-runner.js';
 import { syncNativeMainTools, unregisterAllNativeTools } from './src/native-tools-bridge.js';
 import {
   DEFAULT_DECISION_ROUTER_CONFIG,
@@ -118,6 +127,15 @@ function createDefaultSettingsV2() {
     embeddingRecallConfig: {
       ...DEFAULT_EMBEDDING_RECALL_CONFIG,
     },
+    customPrompts: {
+      observer: '',
+      reflector: '',
+      epochCompactor: '',
+      subagent: '',
+      schemaBootstrap: '',
+      tableSeed: '',
+      relationInfer: '',
+    },
   };
 }
 
@@ -164,7 +182,7 @@ function isApiConfigured(cfg) {
 
 function deepMergeSettings(base, patch) {
   if (!patch || typeof patch !== 'object') return base;
-  const nestedKeys = ['apiConfig', 'observerApiConfig', 'reflectorApiConfig', 'decisionRouterConfig', 'embeddingRecallConfig'];
+  const nestedKeys = ['apiConfig', 'observerApiConfig', 'reflectorApiConfig', 'decisionRouterConfig', 'embeddingRecallConfig', 'customPrompts'];
   for (const [k, v] of Object.entries(patch)) {
     if (v === undefined) continue;
     if (nestedKeys.includes(k) && v && typeof v === 'object' && !Array.isArray(v)) {
@@ -716,6 +734,7 @@ export function createArcLedgerController({
           expectedSessionToken,
           isBackfill: false,
           batchSize: Math.max(10, floors.length),
+          customSystemPrompt: settings.customPrompts?.observer || '',
           signal: ctrl.signal,
         });
 
@@ -747,6 +766,8 @@ export function createArcLedgerController({
             staticBudgetTokens: getStaticCompileOptions(ledger).budgetTokens,
             expectedSessionToken,
             onlyTouchedPeers: true,
+            customSystemPrompt: settings.customPrompts?.reflector || '',
+            customEpochPrompt: settings.customPrompts?.epochCompactor || '',
             signal: ctrl.signal,
           });
           if (reflRes?.ran && !ctrl.signal.aborted && ledger === activeLedger && ledger.sessionToken === expectedSessionToken) {
@@ -1063,6 +1084,7 @@ export function createArcLedgerController({
             mvuMirror,
             embeddingRecall,
             decisionRouter,
+            customSystemPrompt: settings.customPrompts?.subagent || '',
             signal: currentRecallController.signal,
           });
           currentRecallController = null;
@@ -1189,6 +1211,7 @@ export function createArcLedgerController({
           expectedSessionToken,
           isBackfill: true,
           batchSize: Math.max(10, slice.length),
+          customSystemPrompt: settings.customPrompts?.observer || '',
           signal: ctrl.signal,
         });
 
@@ -1218,6 +1241,8 @@ export function createArcLedgerController({
             staticBudgetTokens: getStaticCompileOptions(ledgerRef).budgetTokens,
             expectedSessionToken,
             onlyTouchedPeers: true,
+            customSystemPrompt: settings.customPrompts?.reflector || '',
+            customEpochPrompt: settings.customPrompts?.epochCompactor || '',
             signal: ctrl.signal,
           });
           if (reflRes?.ran && !ctrl.signal.aborted && ledgerRef === activeLedger && ledgerRef.sessionToken === expectedSessionToken) {
@@ -1356,6 +1381,7 @@ export function createArcLedgerController({
       existingPeers: activeLedger?.peers || null,
       existingTables: Object.values(activeLedger?.customTables || {}).map(t => t?.schema).filter(Boolean),
       userRequest,
+      customSystemPrompt: getSettings().customPrompts?.schemaBootstrap || '',
       apiConfig: getEffectiveApiConfig('write'),
     });
     return proposal;
@@ -1370,6 +1396,7 @@ export function createArcLedgerController({
       ledger: activeLedger,
       characterCard: charObj,
       worldInfoEntries,
+      customSystemPrompt: getSettings().customPrompts?.relationInfer || '',
       apiConfig: getEffectiveApiConfig('write'),
     });
     const before = (activeLedger.relations || []).length;
@@ -1392,6 +1419,7 @@ export function createArcLedgerController({
         tableId,
         characterCard: charObj,
         worldInfoEntries,
+        customSystemPrompt: getSettings().customPrompts?.tableSeed || '',
         apiConfig: getEffectiveApiConfig('write'),
       });
       await persistLedger(activeLedger, { immediate: true });
@@ -1472,6 +1500,8 @@ export function createArcLedgerController({
       staticBudgetTokens: getStaticCompileOptions(activeLedger).budgetTokens,
       expectedSessionToken,
       onlyTouchedPeers,
+      customSystemPrompt: getSettings().customPrompts?.reflector || '',
+      customEpochPrompt: getSettings().customPrompts?.epochCompactor || '',
     });
     if (res?.ran && activeLedger.sessionToken === expectedSessionToken) {
       activeLedger.lastReflectorFloor = activeLedger.lastArchivedFloor;
@@ -1747,6 +1777,25 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     let fetchedReflModels = [];
     let fetchedDrModels = [];
     let fetchedEmbModels = [];
+    let promptStatusMsg = '';
+    const DEFAULT_PROMPT_MAP = {
+      observer: buildObserverSystemPrompt(true),
+      reflector: buildReflectorSystemPrompt(),
+      epochCompactor: buildEpochCompactorSystemPrompt(),
+      subagent: buildSubagentSystemPrompt(),
+      schemaBootstrap: DEFAULT_SCHEMA_BOOTSTRAP_PROMPT,
+      tableSeed: DEFAULT_TABLE_SEED_PROMPT,
+      relationInfer: DEFAULT_RELATION_INFER_PROMPT,
+    };
+    const PROMPT_ITEMS = [
+      { key: 'observer', label: '1. 写档观察员（Observer：日常填表提取事实、人物、关系、伏笔与自定义表）' },
+      { key: 'reflector', label: '2. 周期反思器（Reflector：按角色视角复盘心境、表里态度、心结与演变脉络）' },
+      { key: 'epochCompactor', label: '3. 宏观篇章压缩器（Epoch Compactor：长局将早期观察折叠成阶段卷宗）' },
+      { key: 'subagent', label: '4. 查档子代理（Subagent：模式 2 检索工具调用与记忆简报汇总）' },
+      { key: 'schemaBootstrap', label: '5. AI 读卡建表向导（Schema Bootstrap：建表结构与初始行生成）' },
+      { key: 'tableSeed', label: '6. 自定义表初始行补齐（Table Seed：一键补齐单张表初始数据）' },
+      { key: 'relationInfer', label: '7. 人物关系连线推演（Relation Infer：一键 AI 补全关系连线）' },
+    ];
     let mainApiStatusMsg = '';
     let obsStatusMsg = '';
     let reflStatusMsg = '';
@@ -2194,6 +2243,34 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               <button class="arc-btn" id="arc-run-selfcheck">🧪 运行 5 项宿主自检</button>
             </div>
             ${hostCheckOutput ? `<pre class="arc-pre">${escapeHtml(hostCheckOutput)}</pre>` : ''}
+          </div>
+
+          <div class="arc-card">
+            <details>
+              <summary class="arc-card-title" style="cursor:pointer;margin-bottom:0;">
+                <span>📝 提示词自定义中心（全部 7 个 AI 系统提示词可自由修改 / 恢复默认）</span>
+                <span class="arc-muted">${Object.values(settings.customPrompts || {}).filter(v => String(v || '').trim()).length} / 7 已自定义</span>
+              </summary>
+              <div class="arc-muted" style="margin:8px 0;">留空或与默认一致时自动使用内置提示词；修改后点下方「💾 保存提示词」即时生效，建议保留 JSON 输出结构说明以免解析失败。</div>
+              ${PROMPT_ITEMS.map(item => {
+                const customVal = String(settings.customPrompts?.[item.key] || '').trim();
+                const shownVal = customVal || DEFAULT_PROMPT_MAP[item.key] || '';
+                return `
+                  <div style="margin-bottom:10px;padding-top:8px;border-top:1px dashed rgba(148,163,184,0.18);">
+                    <div class="arc-toolbar" style="margin-bottom:4px;justify-content:space-between;">
+                      <strong style="font-size:12.5px;">${escapeHtml(item.label)} ${customVal ? '<span class="arc-tag warn">已自定义</span>' : '<span class="arc-tag muted">默认</span>'}</strong>
+                      <button class="arc-btn arc-prompt-reset" data-pkey="${escapeHtml(item.key)}" style="padding:2px 8px;font-size:11px;">↩️ 恢复默认</button>
+                    </div>
+                    <textarea class="arc-input arc-prompt-ta" data-pkey="${escapeHtml(item.key)}" rows="5" style="width:100%;font-family:monospace;font-size:12px;line-height:1.45;resize:vertical;">${escapeHtml(shownVal)}</textarea>
+                  </div>
+                `;
+              }).join('')}
+              <div class="arc-toolbar" style="margin-top:8px;">
+                <button class="arc-btn primary" id="arc-save-prompts">💾 保存全部提示词</button>
+                <button class="arc-btn warn" id="arc-reset-all-prompts">↩️ 全部恢复默认</button>
+                <span class="arc-muted">${escapeHtml(promptStatusMsg)}</span>
+              </div>
+            </details>
           </div>
         `;
       } else if (activeTab === 'observations') {
@@ -2801,6 +2878,17 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             apiKey: backdrop.querySelector('#arc-emb-key')?.value?.trim() || '',
             timeoutMs,
           },
+          customPrompts: (() => {
+            const nextPrompts = { ...(controller.getSettings().customPrompts || {}) };
+            backdrop.querySelectorAll('.arc-prompt-ta').forEach(ta => {
+              const k = ta.dataset.pkey;
+              if (!k) return;
+              const val = ta.value.trim();
+              const def = String(DEFAULT_PROMPT_MAP[k] || '').trim();
+              nextPrompts[k] = (!val || val === def) ? '' : val;
+            });
+            return nextPrompts;
+          })(),
         });
       };
 
@@ -2809,6 +2897,37 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         await controller.syncWaterlineNow();
         mainApiStatusMsg = '✅ 全部配置与密钥已保存';
         render();
+      });
+      backdrop.querySelector('#arc-save-prompts')?.addEventListener('click', () => {
+        saveOverviewForm();
+        promptStatusMsg = '✅ 提示词配置已保存';
+        render();
+      });
+      backdrop.querySelector('#arc-reset-all-prompts')?.addEventListener('click', () => {
+        controller.updateSettings({
+          customPrompts: {
+            observer: '',
+            reflector: '',
+            epochCompactor: '',
+            subagent: '',
+            schemaBootstrap: '',
+            tableSeed: '',
+            relationInfer: '',
+          },
+        });
+        promptStatusMsg = '✅ 全部 7 个提示词已恢复为内置默认';
+        render();
+      });
+      backdrop.querySelectorAll('.arc-prompt-reset').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const k = btn.dataset.pkey;
+          if (!k) return;
+          const ta = backdrop.querySelector(`.arc-prompt-ta[data-pkey="${k}"]`);
+          if (ta) ta.value = DEFAULT_PROMPT_MAP[k] || '';
+          saveOverviewForm();
+          promptStatusMsg = `✅ 已恢复默认提示词 (${k})`;
+          render();
+        });
       });
       for (const sel of ['#arc-cfg-auto-archive', '#arc-cfg-archive-every', '#arc-cfg-skip-latest', '#arc-cfg-reflector-interval', '#arc-cfg-timeout-sec']) {
         backdrop.querySelector(sel)?.addEventListener('change', async () => {

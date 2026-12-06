@@ -235,6 +235,42 @@ function patchUnlockedFields(target, source, fields) {
  * Analyzes a character card, worldbook entries, detected MVU variables, and optional
  * user instructions to propose custom ledger table schemas & initial seeds.
  */
+export const DEFAULT_SCHEMA_BOOTSTRAP_PROMPT = `你是 ArcLedger v2 角色扮演记忆系统的「卡片结构引导器 (Card Schema Bootstrapper)」。
+请仅输出合法 JSON 对象，禁止输出额外解释或文学描写。
+任务：
+1. 根据角色卡设定、世界书摘要与用户补充需求，设计最适合本卡长期游玩追踪的自定义状态表（tables[]）。
+2. 严禁重复追踪已在 skippedMvuFields 中列出的 MVU 变量字段！若某数值已由 MVU 管理，不要再为它建表或建列。
+3. 每张表必须拥有唯一 ASCII 标识 tableId（严格匹配 /^tbl_[a-zA-Z0-9_-]+$/）、非空 columns[]，以及存在于 columns[].key 中的 primaryKey。
+4. 凡是以角色为主体的自定义表，第一列主键必须统一使用 key="peer_id"（label="人物标识"，严格映射到 knownPeers 中的 id，主角用 "user"），第二列使用 key="name"（label="姓名"），以便与人物关系网及 Observer 填表精确联动。
+5. 若用户要求为新建自定义表补齐初始数据行，请务必在对应表对象的 initialRows[]（或 initialSeeds.tableRows[tableId]）中按 columns[].key 填入从角色卡/世界书提炼的初始行。
+6. 可按需在 disableBuiltins 中列出本卡不需要的内置模块（如 "items" / "factions" / "locations"）。
+7. 可按需在 initialSeeds 中完整提供角色卡与世界书明确已存在的初始 peers、locations、factions 以及已知人物之间的有向关系边 relations（含 user↔NPC 与 NPC↔NPC），确保 JSON 完整闭合。`;
+
+export const DEFAULT_RELATION_INFER_PROMPT = `你是 ArcLedger v2 的「人物谱系关系推演器」。
+请根据已有角色列表（peers）、角色卡/世界书设定、MVU 人际网络（如有）与近期观察，补全这些角色之间的有向关系边（包含 user↔角色 与 角色↔角色）。
+仅输出合法 JSON 对象：
+{
+  "relations": [
+    {
+      "fromId": "peer_id 或 user",
+      "toId": "peer_id 或 user",
+      "label": "简短2-5字关系称谓（如：未婚夫妻、义兄妹、上下属、母子、结拜大哥、宿敌）",
+      "surfaceAttitude": "表面态度",
+      "innerAttitude": "内心真实态度（客观短句，不写网文抒情）",
+      "openKnots": [],
+      "secretsWithheld": []
+    }
+  ]
+}
+注意：fromId/toId 优先严格使用下方 peers 中的 id 或 "user"；禁止编造设定里不存在的关系。`;
+
+export const DEFAULT_TABLE_SEED_PROMPT = `你是 ArcLedger v2 的「自定义表初始数据补齐助手」。请仅输出合法 JSON，严禁额外解释或文学八股。
+任务：根据角色卡、世界书摘要和已有角色列表，为指定自定义表补齐初始数据行。
+规则：
+1. 每行必须严格使用 schema.columns[].key 作为字段名，且必须包含主键 schema.primaryKey。
+2. 忠实从世界书与角色卡提取已有信息；世界书未写明的字段（如未知生辰/年龄）填「未明」或「初始状态」，严禁凭空编造。
+3. 输出格式：{ "rows": [ { "<colKey>": "值", ... } ] }。`;
+
 export async function proposeCardSchemas({
   characterCard,
   worldInfoEntries = [],
@@ -242,6 +278,7 @@ export async function proposeCardSchemas({
   existingPeers = null,
   existingTables = [],
   userRequest = '',
+  customSystemPrompt = '',
   apiConfig,
   signal,
 } = {}) {
@@ -268,16 +305,7 @@ export async function proposeCardSchemas({
     ? existingTables.filter(Boolean).map(t => ({ tableId: t.tableId, name: t.name, primaryKey: t.primaryKey }))
     : [];
 
-  const systemPrompt = `你是 ArcLedger v2 角色扮演记忆系统的「卡片结构引导器 (Card Schema Bootstrapper)」。
-请仅输出合法 JSON 对象，禁止输出额外解释或文学描写。
-任务：
-1. 根据角色卡设定、世界书摘要与用户补充需求，设计最适合本卡长期游玩追踪的自定义状态表（tables[]）。
-2. 严禁重复追踪已在 skippedMvuFields 中列出的 MVU 变量字段！若某数值已由 MVU 管理，不要再为它建表或建列。
-3. 每张表必须拥有唯一 ASCII 标识 tableId（严格匹配 /^tbl_[a-zA-Z0-9_-]+$/）、非空 columns[]，以及存在于 columns[].key 中的 primaryKey。
-4. 凡是以角色为主体的自定义表，第一列主键必须统一使用 key="peer_id"（label="人物标识"，严格映射到 knownPeers 中的 id，主角用 "user"），第二列使用 key="name"（label="姓名"），以便与人物关系网及 Observer 填表精确联动。
-5. 若用户要求为新建自定义表补齐初始数据行，请务必在对应表对象的 initialRows[]（或 initialSeeds.tableRows[tableId]）中按 columns[].key 填入从角色卡/世界书提炼的初始行。
-6. 可按需在 disableBuiltins 中列出本卡不需要的内置模块（如 "items" / "factions" / "locations"）。
-7. 可按需在 initialSeeds 中完整提供角色卡与世界书明确已存在的初始 peers、locations、factions 以及已知人物之间的有向关系边 relations（含 user↔NPC 与 NPC↔NPC），确保 JSON 完整闭合。`;
+  const systemPrompt = String(customSystemPrompt || '').trim() || DEFAULT_SCHEMA_BOOTSTRAP_PROMPT;
 
   const userPrompt = JSON.stringify({
     characterCard: cardDigest,
@@ -737,6 +765,7 @@ export async function inferPeerRelations({
   ledger,
   characterCard,
   worldInfoEntries = [],
+  customSystemPrompt = '',
   apiConfig,
   signal,
 } = {}) {
@@ -750,23 +779,7 @@ export async function inferPeerRelations({
   const recentObs = (ledger?.observations || []).slice(-30).map(o => `[F${o.sourceFloor}] ${o.fact}`);
   const mvuRelHint = ledger?.mvuMirror?.statData?.人际网络 ?? ledger?.mvuMirror?.statData?.relations ?? null;
 
-  const systemPrompt = `你是 ArcLedger v2 的「人物谱系关系推演器」。
-请根据已有角色列表（peers）、角色卡/世界书设定、MVU 人际网络（如有）与近期观察，补全这些角色之间的有向关系边（包含 user↔角色 与 角色↔角色）。
-仅输出合法 JSON 对象：
-{
-  "relations": [
-    {
-      "fromId": "peer_id 或 user",
-      "toId": "peer_id 或 user",
-      "label": "简短2-5字关系称谓（如：未婚夫妻、义兄妹、上下属、母子、结拜大哥、宿敌）",
-      "surfaceAttitude": "表面态度",
-      "innerAttitude": "内心真实态度（客观短句，不写网文抒情）",
-      "openKnots": [],
-      "secretsWithheld": []
-    }
-  ]
-}
-注意：fromId/toId 优先严格使用下方 peers 中的 id 或 "user"；禁止编造设定里不存在的关系。`;
+  const systemPrompt = String(customSystemPrompt || '').trim() || DEFAULT_RELATION_INFER_PROMPT;
 
   const userPrompt = JSON.stringify({
     peers,
@@ -839,6 +852,7 @@ export async function seedCustomTableRows({
   tableId,
   characterCard,
   worldInfoEntries = [],
+  customSystemPrompt = '',
   apiConfig,
   signal,
 } = {}) {
@@ -850,12 +864,7 @@ export async function seedCustomTableRows({
   const worldbookDigest = buildWorldbookDigest(worldInfoEntries, MAX_WORLDBOOK_DIGEST_CHARS);
   const cardDigest = buildCharacterCardDigest(characterCard);
 
-  const systemPrompt = `你是 ArcLedger v2 的「自定义表初始数据补齐助手」。请仅输出合法 JSON，严禁额外解释或文学八股。
-任务：根据角色卡、世界书摘要和已有角色列表，为指定自定义表补齐初始数据行。
-规则：
-1. 每行必须严格使用 schema.columns[].key 作为字段名，且必须包含主键 schema.primaryKey。
-2. 忠实从世界书与角色卡提取已有信息；世界书未写明的字段（如未知生辰/年龄）填「未明」或「初始状态」，严禁凭空编造。
-3. 输出格式：{ "rows": [ { "<colKey>": "值", ... } ] }。`;
+  const systemPrompt = String(customSystemPrompt || '').trim() || DEFAULT_TABLE_SEED_PROMPT;
 
   const userPrompt = JSON.stringify({
     schema: table.schema,

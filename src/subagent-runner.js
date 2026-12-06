@@ -279,7 +279,7 @@ export function shouldRunSubagent({
   };
 }
 
-function buildSubagentSystemPrompt() {
+export function buildSubagentSystemPrompt() {
   return `你是角色扮演记忆系统的「只读幕后检索子代理」。
 你的职责是使用只读工具（或提供的记忆目录）检索与当前对话最相关的历史事实、未完线程、人物关系与原话线索，最终输出严格 JSON。
 核心约束：
@@ -501,6 +501,7 @@ export async function runMemorySubagent({
   decisionRouter,
   maxTurns = DEFAULT_MAX_TURNS,
   timeoutMs,
+  customSystemPrompt = '',
   signal,
 } = {}) {
   const safeLedger = ledger && typeof ledger === 'object' ? ledger : {};
@@ -536,7 +537,7 @@ export async function runMemorySubagent({
   };
 
   const activeTurnPeers = resolveActiveTurnPeers(safeLedger, latestUserText);
-  const systemPrompt = buildSubagentSystemPrompt();
+  const systemPrompt = String(customSystemPrompt || '').trim() || buildSubagentSystemPrompt();
   const readTools = createReadTools({
     ledger: safeLedger,
     chat,

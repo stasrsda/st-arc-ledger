@@ -335,7 +335,7 @@ async function consultDecisionRouter({
   return { proceed: true, draft: enforceNonPresentGuard(audited) };
 }
 
-function buildObserverSystemPrompt(isMultiFloor) {
+export function buildObserverSystemPrompt(isMultiFloor = true) {
   return [
     '你是角色扮演记忆系统的「异步观察员 (Observer)」。请严格基于给定的已清洗楼层文本提取客观事实增量，仅输出合法 JSON，严禁输出文学描写、抒情套话或多余解释。',
     '核心规则：',
@@ -471,6 +471,7 @@ export async function runObserverBatch({
   expectedSessionToken,
   isBackfill = false,
   batchSize = DEFAULT_OBSERVER_BATCH_SIZE,
+  customSystemPrompt = '',
   signal,
 } = {}) {
   const result = {
@@ -538,7 +539,7 @@ export async function runObserverBatch({
     const { annotatedText, sentenceMap } = annotateMessagesForExtraction(batchItems);
     const itemByFloor = new Map(batchItems.map(item => [item.floor, item]));
 
-    const systemPrompt = buildObserverSystemPrompt(batchItems.length > 1);
+    const systemPrompt = String(customSystemPrompt || '').trim() || buildObserverSystemPrompt(batchItems.length > 1);
     const userPrompt = buildObserverUserPrompt({
       ledger,
       batchItems,
@@ -671,7 +672,7 @@ export async function runObserverBatch({
   return result;
 }
 
-function buildReflectorSystemPrompt() {
+export function buildReflectorSystemPrompt() {
   return [
     '你是角色扮演记忆系统的「克制型辩证反思器 (Restrained Dialectic Reflector)」。请仅输出合法 JSON，严禁使用华丽辞藻、文学腔、煽情修辞或过度戏剧化推断（no purple prose or melodramatic narration）。',
     '核心原则：',
@@ -682,7 +683,7 @@ function buildReflectorSystemPrompt() {
   ].join('\n');
 }
 
-function buildEpochCompactorSystemPrompt() {
+export function buildEpochCompactorSystemPrompt() {
   return [
     '你是角色扮演记忆系统的「宏观篇章压缩器 (Epoch Compactor)」。请仅输出合法 JSON，严禁华丽文学腔或网文八股（严禁「风云突变」「暗流涌动」「命运的齿轮」等套话）。',
     '任务：用平实克制的史官/纪事档案体，将提供的早期观察记录浓缩为一个客观宏观篇章摘要，只保留时间/地点/人物/因果转折与代表性引言 ID。',
@@ -703,6 +704,7 @@ async function runEpochCompactionIfNeeded({
   apiConfig,
   staticBudgetTokens,
   expectedSessionToken,
+  customEpochPrompt = '',
   signal,
 }) {
   const budget = Number.isFinite(staticBudgetTokens) && staticBudgetTokens > 0
@@ -739,7 +741,7 @@ async function runEpochCompactionIfNeeded({
 
   const llmOutcome = await invokeAuditedLLM({
     role: 'epoch_compactor',
-    systemPrompt: buildEpochCompactorSystemPrompt(),
+    systemPrompt: String(customEpochPrompt || '').trim() || buildEpochCompactorSystemPrompt(),
     userPrompt: JSON.stringify({
       observations: foldedObs.map(o => ({
         id: o.id,
@@ -791,6 +793,8 @@ export async function runDialecticReflector({
   staticBudgetTokens = DEFAULT_STATIC_BUDGET_TOKENS,
   expectedSessionToken,
   onlyTouchedPeers = false,
+  customSystemPrompt = '',
+  customEpochPrompt = '',
   signal,
 } = {}) {
   const emptyResult = {
@@ -807,7 +811,7 @@ export async function runDialecticReflector({
     p => p && p.id !== 'user' && p.status === 'active',
   );
 
-  const systemPrompt = buildReflectorSystemPrompt();
+  const systemPrompt = String(customSystemPrompt || '').trim() || buildReflectorSystemPrompt();
   const noNewAnomalyPeers = [];
   const peerReflections = [];
   const relationUpdates = [];
@@ -924,6 +928,7 @@ export async function runDialecticReflector({
     apiConfig,
     staticBudgetTokens,
     expectedSessionToken,
+    customEpochPrompt,
     signal,
   });
 
