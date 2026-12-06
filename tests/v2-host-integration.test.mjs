@@ -681,3 +681,66 @@ test('Auto-archive settings: autoArchiveEnabled, archiveEveryNFloors cadence, an
   assert.equal(controller.getActiveLedger().lastArchivedFloor, 3, 'latest floor #3 should be archived when skipLatestFloor=false');
 });
 
+test('Reflector cheap-model routing: reflectorApiConfig routes Reflector separately from Observer/Main API', async () => {
+  const { ctx } = createMockSTContext();
+  const storageAdapter = createStorageAdapter({ fetchImpl: null, debounceMs: 0 });
+  const calledUrls = [];
+
+  const controller = createArcLedgerController({
+    getContext: () => ctx,
+    storageAdapter,
+    fetchImpl: async (url) => {
+      calledUrls.push(String(url));
+      if (String(url).includes('cheap-reflector.local')) {
+        return createJsonResponse({
+          choices: [{ message: { content: JSON.stringify({ peerId: 'p_su', status: 'no_new_anomaly' }) } }],
+        });
+      }
+      return createJsonResponse({
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              floors: [
+                {
+                  floor: 0,
+                  frame: 'present',
+                  peerSignals: [{ id: 'p_su', name: '苏清寒', tier: 'core' }],
+                  observations: [{ id: 'obs_r0', fact: '初遇', knownBy: ['user', 'p_su'] }],
+                },
+                { floor: 1, frame: 'present', observations: [] },
+                { floor: 2, frame: 'present', observations: [] },
+              ],
+            }),
+          },
+        }],
+      });
+    },
+  });
+
+  controller.updateSettings({
+    readMode: 'pure_wide_prefix',
+    reflectorInterval: 2,
+    apiConfig: {
+      channel: 'direct',
+      baseUrl: 'https://main-quota.local/v1',
+      apiKey: 'sk-main',
+      model: 'flagship-limited',
+    },
+    reflectorApiConfig: {
+      useSameAsObserver: false,
+      channel: 'direct',
+      baseUrl: 'https://cheap-reflector.local/v1',
+      apiKey: 'sk-cheap',
+      model: 'cheap-flash',
+    },
+  });
+
+  await controller.onChatChanged();
+  await controller.runBackfill({ batchSize: 20 });
+
+  assert.ok(calledUrls.some(u => u.includes('main-quota.local')), 'Observer must call main/observer API');
+  assert.ok(calledUrls.some(u => u.includes('cheap-reflector.local')), 'Reflector must route to cheap reflectorApiConfig');
+  assert.equal(calledUrls.filter(u => u.includes('main-quota.local')).length, 1, 'Main quota API must only be called once for Observer');
+});
+
+

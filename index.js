@@ -101,6 +101,15 @@ function createDefaultSettingsV2() {
       profileId: '',
       timeoutMs: 90000,
     },
+    reflectorApiConfig: {
+      useSameAsObserver: true,
+      channel: 'direct',
+      baseUrl: '',
+      apiKey: '',
+      model: 'gpt-4o-mini',
+      profileId: '',
+      timeoutMs: 90000,
+    },
     decisionRouterConfig: {
       ...DEFAULT_DECISION_ROUTER_CONFIG,
     },
@@ -153,7 +162,7 @@ function isApiConfigured(cfg) {
 
 function deepMergeSettings(base, patch) {
   if (!patch || typeof patch !== 'object') return base;
-  const nestedKeys = ['apiConfig', 'observerApiConfig', 'decisionRouterConfig', 'embeddingRecallConfig'];
+  const nestedKeys = ['apiConfig', 'observerApiConfig', 'reflectorApiConfig', 'decisionRouterConfig', 'embeddingRecallConfig'];
   for (const [k, v] of Object.entries(patch)) {
     if (v === undefined) continue;
     if (nestedKeys.includes(k) && v && typeof v === 'object' && !Array.isArray(v)) {
@@ -312,10 +321,16 @@ export function createArcLedgerController({
 
   function getEffectiveApiConfig(kind = 'read') {
     const settings = getSettings();
-    const base =
-      kind === 'write' && settings.observerApiConfig && !settings.observerApiConfig.useSameAsMain
-        ? settings.observerApiConfig
-        : settings.apiConfig;
+    let base = settings.apiConfig;
+    if (kind === 'write' && settings.observerApiConfig && !settings.observerApiConfig.useSameAsMain) {
+      base = settings.observerApiConfig;
+    } else if (kind === 'reflect') {
+      if (settings.reflectorApiConfig && settings.reflectorApiConfig.useSameAsObserver === false) {
+        base = settings.reflectorApiConfig;
+      } else if (settings.observerApiConfig && !settings.observerApiConfig.useSameAsMain) {
+        base = settings.observerApiConfig;
+      }
+    }
     return {
       ...base,
       ...(fetchImpl ? { fetchImpl } : {}),
@@ -714,15 +729,17 @@ export function createArcLedgerController({
         const rawReflInterval = Number(settings.reflectorInterval);
         const interval = Number.isFinite(rawReflInterval) ? rawReflInterval : 0;
         const lastRefl = Number.isInteger(ledger.lastReflectorFloor) ? ledger.lastReflectorFloor : -1;
+        const reflectApiCfg = getEffectiveApiConfig('reflect');
         if (
           interval > 0 &&
+          isApiConfigured(reflectApiCfg) &&
           res.processedFloors.length > 0 &&
           ledger.lastArchivedFloor - lastRefl >= interval
         ) {
           const reflRes = await runDialecticReflector({
             ledger,
             currentFloor: ledger.lastArchivedFloor,
-            apiConfig: writeApiCfg,
+            apiConfig: reflectApiCfg,
             decisionRouter,
             staticBudgetTokens: getStaticCompileOptions(ledger).budgetTokens,
             expectedSessionToken,
@@ -1127,15 +1144,17 @@ export function createArcLedgerController({
         runtimeStatus.backfillProgress = { ...backfillProgress };
 
         const lastRefl = Number.isInteger(ledgerRef.lastReflectorFloor) ? ledgerRef.lastReflectorFloor : -1;
+        const reflectApiCfg = getEffectiveApiConfig('reflect');
         if (
           reflectorInterval > 0 &&
+          isApiConfigured(reflectApiCfg) &&
           res.processedFloors.length > 0 &&
           ledgerRef.lastArchivedFloor - lastRefl >= reflectorInterval
         ) {
           const reflRes = await runDialecticReflector({
             ledger: ledgerRef,
             currentFloor: ledgerRef.lastArchivedFloor,
-            apiConfig: writeApiCfg,
+            apiConfig: reflectApiCfg,
             decisionRouter,
             staticBudgetTokens: getStaticCompileOptions(ledgerRef).budgetTokens,
             expectedSessionToken,
@@ -1351,6 +1370,31 @@ export function createArcLedgerController({
     return purged;
   }
 
+  async function runManualReflector({ onlyTouchedPeers = true } = {}) {
+    const ctx = getContext();
+    if (!ctx || ctx.groupId || !activeLedger) return { ran: false, error: '无活跃账本' };
+    const reflectApiCfg = getEffectiveApiConfig('reflect');
+    if (!isApiConfigured(reflectApiCfg)) return { ran: false, error: '未配置反思模型 API' };
+    const { decisionRouter } = buildEnhancementSlots();
+    const expectedSessionToken = activeLedger.sessionToken;
+    const res = await runDialecticReflector({
+      ledger: activeLedger,
+      currentFloor: Math.max(0, activeLedger.lastArchivedFloor ?? 0),
+      apiConfig: reflectApiCfg,
+      decisionRouter,
+      staticBudgetTokens: getStaticCompileOptions(activeLedger).budgetTokens,
+      expectedSessionToken,
+      onlyTouchedPeers,
+    });
+    if (res?.ran && activeLedger.sessionToken === expectedSessionToken) {
+      activeLedger.lastReflectorFloor = activeLedger.lastArchivedFloor;
+      activeLedger.staticPrefixSnapshot = null;
+      await persistLedger(activeLedger, { immediate: true });
+      emitStatusChange();
+    }
+    return res;
+  }
+
   async function testSlotConnection(slot = 'main') {
     const settings = getSettings();
     if (slot === 'decision_router') {
@@ -1361,7 +1405,8 @@ export function createArcLedgerController({
       const { embeddingRecall } = buildEnhancementSlots();
       return embeddingRecall.testConnection();
     }
-    const cfg = getEffectiveApiConfig(slot === 'observer' ? 'write' : 'read');
+    const kind = slot === 'reflector' ? 'reflect' : (slot === 'observer' ? 'write' : 'read');
+    const cfg = getEffectiveApiConfig(kind);
     const t0 = Date.now();
     try {
       await callSecondaryLLM({
@@ -1380,6 +1425,7 @@ export function createArcLedgerController({
     const settings = getSettings();
     let cfg = settings.apiConfig;
     if (slot === 'observer' && !settings.observerApiConfig?.useSameAsMain) cfg = settings.observerApiConfig;
+    if (slot === 'reflector' && settings.reflectorApiConfig?.useSameAsObserver === false) cfg = settings.reflectorApiConfig;
     if (slot === 'decision_router') cfg = settings.decisionRouterConfig;
     if (slot === 'embedding_recall') cfg = settings.embeddingRecallConfig;
     try {
@@ -1529,6 +1575,7 @@ export function createArcLedgerController({
     syncWaterlineNow,
     refreshMvuNow,
     runBackfill,
+    runManualReflector,
     pauseBackfill,
     resumeBackfill,
     triggerTruncateRefill,
@@ -1609,10 +1656,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     let hostCheckOutput = '';
     let fetchedMainModels = [];
     let fetchedObsModels = [];
+    let fetchedReflModels = [];
     let fetchedDrModels = [];
     let fetchedEmbModels = [];
     let mainApiStatusMsg = '';
     let obsStatusMsg = '';
+    let reflStatusMsg = '';
     let drStatusMsg = '';
     let embStatusMsg = '';
     let peersViewMode = 'graph'; // 'graph' | 'list'
@@ -1856,6 +1905,31 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                 <span id="arc-obs-api-msg" class="arc-muted">${escapeHtml(obsStatusMsg)}</span>
               </div>
             ` : ''}
+            <div class="arc-toolbar" style="margin-top:8px;padding-top:8px;border-top:1px dashed rgba(148,163,184,0.2);">
+              <label><input type="checkbox" id="arc-refl-same" ${settings.reflectorApiConfig?.useSameAsObserver !== false ? 'checked' : ''}/> 周期反思 / 压缩 Reflector 复用写档模型（取消可单独分流给廉价/不限次模型）</label>
+            </div>
+            ${settings.reflectorApiConfig?.useSameAsObserver === false ? `
+              <div class="arc-grid-3" style="margin-top:6px;">
+                <input class="arc-input" id="arc-refl-url" placeholder="Reflector Base URL (如硅基流动/中转)" value="${escapeHtml(settings.reflectorApiConfig?.baseUrl || '')}"/>
+                <input class="arc-input" type="password" id="arc-refl-key" placeholder="Reflector API Key" value="${escapeHtml(settings.reflectorApiConfig?.apiKey || '')}"/>
+                <input class="arc-input" id="arc-refl-model" list="arc-refl-model-datalist" placeholder="Reflector 廉价模型名" value="${escapeHtml(settings.reflectorApiConfig?.model || '')}"/>
+                <datalist id="arc-refl-model-datalist">
+                  ${fetchedReflModels.map(m => `<option value="${escapeHtml(m)}"></option>`).join('')}
+                </datalist>
+              </div>
+              <div class="arc-toolbar" style="margin-top:6px;">
+                <button class="arc-btn" id="arc-save-refl-key">💾 保存反思模型</button>
+                <button class="arc-btn" id="arc-fetch-refl-models">📥 拉取反思 /models</button>
+                <button class="arc-btn" id="arc-test-refl-api">🧪 测试反思模型</button>
+                ${fetchedReflModels.length > 0 ? `
+                  <select class="arc-select" id="arc-fetched-refl-pick">
+                    <option value="">-- 选择反思模型 (${fetchedReflModels.length}) --</option>
+                    ${fetchedReflModels.map(m => `<option value="${escapeHtml(m)}" ${settings.reflectorApiConfig?.model === m ? 'selected' : ''}>${escapeHtml(m)}</option>`).join('')}
+                  </select>
+                ` : ''}
+                <span id="arc-refl-api-msg" class="arc-muted">${escapeHtml(reflStatusMsg)}</span>
+              </div>
+            ` : ''}
           </div>
 
           <div class="arc-grid-2">
@@ -1962,6 +2036,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             <div class="arc-toolbar">
               <button class="arc-btn primary" id="arc-save-all-cfg">💾 保存全部配置</button>
               <button class="arc-btn" id="arc-run-backfill" ${status.backfillRunning ? 'disabled' : ''}>▶️ 手动补档 (${status.pendingFloors.length} 待归档)</button>
+              <button class="arc-btn" id="arc-run-manual-reflector">🧠 手动反思/压缩</button>
               <button class="arc-btn warn" id="arc-toggle-pause">${status.backfillPaused ? '▶️ 恢复补档' : '⏸️ 暂停补档'}</button>
               <input class="arc-input" type="number" id="arc-refill-floor" style="width:90px;" value="0" min="0"/>
               <button class="arc-btn danger" id="arc-do-refill">✂️ 砍头重填</button>
@@ -2465,6 +2540,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         const channel = backdrop.querySelector('#arc-api-channel')?.value || 'direct';
         const modelOrProfile = backdrop.querySelector('#arc-api-model')?.value?.trim() || '';
         const useSame = Boolean(backdrop.querySelector('#arc-obs-same')?.checked);
+        const reflUseSame = backdrop.querySelector('#arc-refl-same') ? Boolean(backdrop.querySelector('#arc-refl-same').checked) : true;
         controller.updateSettings({
           enabled: Boolean(backdrop.querySelector('#arc-cfg-enabled')?.checked),
           readMode: backdrop.querySelector('#arc-cfg-readmode')?.value || 'hybrid_subagent',
@@ -2488,6 +2564,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               baseUrl: backdrop.querySelector('#arc-obs-url')?.value?.trim() || '',
               apiKey: backdrop.querySelector('#arc-obs-key')?.value?.trim() || '',
               model: backdrop.querySelector('#arc-obs-model')?.value?.trim() || '',
+            } : {}),
+          },
+          reflectorApiConfig: {
+            useSameAsObserver: reflUseSame,
+            ...(!reflUseSame ? {
+              baseUrl: backdrop.querySelector('#arc-refl-url')?.value?.trim() || '',
+              apiKey: backdrop.querySelector('#arc-refl-key')?.value?.trim() || '',
+              model: backdrop.querySelector('#arc-refl-model')?.value?.trim() || '',
             } : {}),
           },
           decisionRouterConfig: {
@@ -2544,6 +2628,66 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       backdrop.querySelector('#arc-obs-same')?.addEventListener('change', () => {
         saveOverviewForm();
         render();
+      });
+      backdrop.querySelector('#arc-refl-same')?.addEventListener('change', () => {
+        saveOverviewForm();
+        render();
+      });
+      backdrop.querySelector('#arc-save-refl-key')?.addEventListener('click', () => {
+        saveOverviewForm();
+        reflStatusMsg = '✅ 反思分流模型已保存';
+        render();
+      });
+      backdrop.querySelector('#arc-fetch-refl-models')?.addEventListener('click', async () => {
+        saveOverviewForm();
+        reflStatusMsg = '⏳ 正在拉取反思 /models...';
+        render();
+        try {
+          const models = await controller.fetchSlotModels('reflector');
+          fetchedReflModels = Array.isArray(models) ? models : [];
+          reflStatusMsg = fetchedReflModels.length > 0 ? `✅ 拉取成功 (${fetchedReflModels.length} 个模型)` : '⚠️ 返回模型列表为空';
+        } catch (err) {
+          reflStatusMsg = `❌ 拉取失败: ${err.message}`;
+        }
+        render();
+      });
+      backdrop.querySelector('#arc-fetched-refl-pick')?.addEventListener('change', e => {
+        if (!e.target.value) return;
+        const inp = backdrop.querySelector('#arc-refl-model');
+        if (inp) inp.value = e.target.value;
+        saveOverviewForm();
+        reflStatusMsg = `✅ 已选反思模型: ${e.target.value}`;
+        render();
+      });
+      backdrop.querySelector('#arc-test-refl-api')?.addEventListener('click', async () => {
+        saveOverviewForm();
+        reflStatusMsg = '⏳ 正在测试反思模型...';
+        render();
+        const res = await controller.testSlotConnection('reflector');
+        reflStatusMsg = res.ok ? `✅ 反思模型正常 (${res.latencyMs}ms)` : `❌ 失败: ${res.error}`;
+        render();
+      });
+      backdrop.querySelector('#arc-run-manual-reflector')?.addEventListener('click', async e => {
+        saveOverviewForm();
+        const btn = e.currentTarget;
+        const orig = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = '⏳ 反思/压缩中...';
+        try {
+          const res = await controller.runManualReflector({ onlyTouchedPeers: true });
+          if (res?.error) {
+            alert(`反思失败: ${res.error}`);
+          } else {
+            alert(res?.ran
+              ? `反思完成：更新关系 ${res.updatedRelations || 0} 条，无新增异常角色 ${(res.noNewAnomalyPeers || []).length} 位${res.createdEpochId ? `，生成篇章 ${res.createdEpochId}` : ''}`
+              : '本次无需要反思的新出场角色或未触发更新。');
+          }
+          render();
+        } catch (err) {
+          alert(`反思失败: ${err.message}`);
+          btn.disabled = false;
+          btn.textContent = orig;
+        }
       });
       backdrop.querySelector('#arc-fetched-model-pick')?.addEventListener('change', e => {
         if (!e.target.value) return;
