@@ -92,6 +92,7 @@ function createDefaultSettingsV2() {
     archiveEveryNFloors: 1,
     skipLatestFloor: true,
     autoRefreshStaticPrefix: true,
+    observerWorldbookInit: false,
     requestTimeoutSec: 600,
     useNativeRegex: true,
     customRegexPatterns: [],
@@ -867,7 +868,9 @@ export function createArcLedgerController({
     const task = (async () => {
       try {
         const ctxNow = getContext();
-        const worldInfoEntries = ctxNow ? await collectBoundWorldbookEntries(ctxNow) : [];
+        const worldInfoEntries = (settings.observerWorldbookInit === true && ctxNow)
+          ? await collectBoundWorldbookEntries(ctxNow)
+          : [];
         const res = await runObserverBatch({
           ledger,
           chat: chatSnapshot,
@@ -1347,7 +1350,9 @@ export function createArcLedgerController({
     const reflectorInterval = Number.isFinite(rawReflInterval) ? rawReflInterval : 0;
 
     try {
-      const worldInfoEntries = await collectBoundWorldbookEntries(ctx);
+      const worldInfoEntries = settings.observerWorldbookInit === true
+        ? await collectBoundWorldbookEntries(ctx)
+        : [];
       for (let i = 0; i < allPending.length; i += Math.max(1, batchSize)) {
         if (backfillPaused || ctrl.signal.aborted) break;
         if (ledgerRef !== activeLedger || ledgerRef.sessionToken !== expectedSessionToken) break;
@@ -2392,6 +2397,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
                 <input type="checkbox" id="arc-cfg-auto-refresh-static" ${settings.autoRefreshStaticPrefix !== false ? 'checked' : ''}/> 改动后自动刷新静态快照（400ms 防抖合并）
               </label>
+              <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
+                <input type="checkbox" id="arc-cfg-observer-wb-init" ${settings.observerWorldbookInit === true ? 'checked' : ''}/> 填表/重填时附带世界书初始化（按出场角色带入世界书；关闭则仅读楼层正文）
+              </label>
             </div>
             <div class="arc-toolbar">
               <button class="arc-btn primary" id="arc-save-all-cfg">💾 保存全部配置</button>
@@ -3016,6 +3024,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           archiveEveryNFloors: Math.max(1, Math.min(50, Math.floor(Number(backdrop.querySelector('#arc-cfg-archive-every')?.value) || 1))),
           skipLatestFloor: Boolean(backdrop.querySelector('#arc-cfg-skip-latest')?.checked),
           autoRefreshStaticPrefix: Boolean(backdrop.querySelector('#arc-cfg-auto-refresh-static')?.checked),
+          observerWorldbookInit: Boolean(backdrop.querySelector('#arc-cfg-observer-wb-init')?.checked),
           reflectorInterval: Math.max(0, Math.min(100, Math.floor(Number(backdrop.querySelector('#arc-cfg-reflector-interval')?.value) || 0))),
           requestTimeoutSec: timeoutSec,
           apiConfig: {
@@ -3112,7 +3121,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           render();
         });
       });
-      for (const sel of ['#arc-cfg-auto-archive', '#arc-cfg-archive-every', '#arc-cfg-skip-latest', '#arc-cfg-auto-refresh-static', '#arc-cfg-reflector-interval', '#arc-cfg-timeout-sec']) {
+      for (const sel of ['#arc-cfg-auto-archive', '#arc-cfg-archive-every', '#arc-cfg-skip-latest', '#arc-cfg-auto-refresh-static', '#arc-cfg-observer-wb-init', '#arc-cfg-reflector-interval', '#arc-cfg-timeout-sec']) {
         backdrop.querySelector(sel)?.addEventListener('change', async () => {
           saveOverviewForm();
           await controller.syncWaterlineNow();
