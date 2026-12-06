@@ -58,6 +58,9 @@ function formatPeerList(ledger, ids) {
 }
 
 function buildMvuTrackedSets(ledger, options = {}) {
+  if (options?.mvuDedup === false) {
+    return { exactSet: new Set(), leafSet: new Set() };
+  }
   const rawKeys = [
     ...(Array.isArray(ledger?.mvuMirror?.trackedKeys) ? ledger.mvuMirror.trackedKeys : []),
     ...(Array.isArray(options?.mvuTrackedKeys) ? options.mvuTrackedKeys : []),
@@ -587,7 +590,12 @@ function formatSubagentBriefingItems(subagentBriefing) {
     if (typeof item !== 'object') continue;
     const titlePart = item.title ? `[${item.title}] ` : '';
     const body = item.content ?? item.text ?? item.summary ?? item.detail ?? item.desc ?? item.cue ?? '';
-    const mainText = `${titlePart}${body}`.trim();
+    const quoteText = typeof item.quote === 'string' ? item.quote.trim() : '';
+    const quoteFloorTag = item.quoteFloor != null && Number.isFinite(Number(item.quoteFloor))
+      ? `[F${Number(item.quoteFloor)}]`
+      : '';
+    const quotePart = quoteText ? ` 「${quoteText}」${quoteFloorTag}` : '';
+    const mainText = `${titlePart}${body}${quotePart}`.trim();
     if (!mainText && !item.epistemicWarning) continue;
     const warning = item.epistemicWarning ? ` (${String(item.epistemicWarning).trim()})` : '';
     lines.push(`- ${mainText}${warning}`);

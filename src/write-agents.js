@@ -159,7 +159,12 @@ function verifyObservationQuotes(obs, floorItem, floorSentenceMap, perFloorItems
       if (entry == null) continue;
       const entrySpeaker = typeof entry === 'object' ? entry.speaker : undefined;
       const entryText = typeof entry === 'string' ? entry : String(entry?.text ?? '');
-      const res = verifyAndResolveQuotes([entry], floorSentenceMap, perFloorItemsByUid);
+      const isSentenceRef = typeof entry === 'string' && (
+        floorSentenceMap?.has(entry.trim()) ||
+        /^M\d+\.S\d+(?:-(?:M\d+\.)?S\d+)?$/.test(entry.trim())
+      );
+      const quoteProbe = (typeof entry === 'string' && !isSentenceRef) ? { text: entry } : entry;
+      const res = verifyAndResolveQuotes([quoteProbe], floorSentenceMap, perFloorItemsByUid);
       if (res.verifiedQuotes.length > 0) {
         for (const vq of res.verifiedQuotes) {
           pushUniqueQuote({
@@ -803,24 +808,37 @@ export async function runDialecticReflector({
       visibleThreads: visibleInput.visibleThreads,
     });
 
-    const llmOutcome = await invokeAuditedLLM({
-      role: 'reflector',
-      systemPrompt,
-      userPrompt,
-      apiConfig,
-      signal,
-      expectedSessionToken,
-      ledger,
-    });
+    let llmOutcome;
+    try {
+      llmOutcome = await invokeAuditedLLM({
+        role: 'reflector',
+        systemPrompt,
+        userPrompt,
+        apiConfig,
+        signal,
+        expectedSessionToken,
+        ledger,
+      });
+    } catch (err) {
+      if (
+        err?.name === 'AssertionError' ||
+        err?.code === 'ERR_ASSERTION' ||
+        err?.code === 'STRICT_SLOT_HALT' ||
+        String(err?.message || '').startsWith('STRICT_SLOT_HALT')
+      ) {
+        throw err;
+      }
+      continue;
+    }
 
     if (llmOutcome.stale) {
       return emptyResult;
     }
 
-    hadLlmWork = true;
     if (llmOutcome.skippedBySafety) {
       continue;
     }
+    hadLlmWork = true;
 
     const parsed = llmOutcome.parsed;
     const resolvedPeerId = resolveCanonicalPeerId(ledger, parsed.peerId || peer.id);

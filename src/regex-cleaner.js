@@ -135,8 +135,11 @@ export function cleanFloorText(rawText, options = {}) {
       if (res.matched) strippedSet.add(rule.name);
     }
 
-    if (Array.isArray(options?.customStripPatterns)) {
-      for (const patternStr of options.customStripPatterns) {
+    const customPatterns = Array.isArray(options?.customStripPatterns)
+      ? options.customStripPatterns
+      : (Array.isArray(options?.customPatterns) ? options.customPatterns : null);
+    if (customPatterns) {
+      for (const patternStr of customPatterns) {
         const compiled = compileCustomPattern(patternStr);
         if (!compiled) continue;
         const res = stripWithPattern(text, compiled.regex);

@@ -181,6 +181,7 @@ export function createArcLedgerController({
   let fallbackSettings = createDefaultSettingsV2();
   let activeLedger = null;
   let activeChatId = null;
+  let chatChangeSeq = 0;
   let nativeRegexEngine = injectedNativeRegex || null;
   let nativeRegexLoaded = Boolean(injectedNativeRegex);
   let lastMvuStatData = null;
@@ -286,7 +287,18 @@ export function createArcLedgerController({
   function updateSettings(patch) {
     const settings = getSettings();
     deepMergeSettings(settings, patch);
+    if (
+      activeLedger &&
+      patch &&
+      typeof patch === 'object' &&
+      ('budgetPreset' in patch || 'customBudgetTokens' in patch || 'mvuDedup' in patch || 'recentWindow' in patch)
+    ) {
+      activeLedger.staticPrefixSnapshot = null;
+    }
     const ctx = getContext();
+    if (patch && typeof patch === 'object' && ('readMode' in patch || 'enabled' in patch)) {
+      syncMode3Tools(ctx, activeLedger);
+    }
     ctx?.saveSettingsDebounced?.();
     emitStatusChange();
     return settings;
@@ -335,7 +347,7 @@ export function createArcLedgerController({
     return {
       useNativeRegex: Boolean(settings.useNativeRegex),
       nativeRegex: settings.useNativeRegex ? nativeRegexEngine : null,
-      customPatterns: Array.isArray(settings.customRegexPatterns) ? settings.customRegexPatterns : [],
+      customStripPatterns: Array.isArray(settings.customRegexPatterns) ? settings.customRegexPatterns : [],
     };
   }
 
@@ -401,6 +413,7 @@ export function createArcLedgerController({
       mvuMirror: ledger?.mvuMirror || null,
       embeddingRecall,
       decisionRouter,
+      onToolCall: ev => recordTrace({ kind: 'native_tool_call', ...ev }),
     });
 
     const syncRes = syncNativeMainTools({
@@ -451,17 +464,115 @@ export function createArcLedgerController({
     return ref;
   }
 
+  function flattenStatDataKeys(obj, prefix = '', out = []) {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return out;
+    for (const [k, v] of Object.entries(obj)) {
+      if (!k) continue;
+      const fullPath = prefix ? `${prefix}.${k}` : k;
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        const subKeys = Object.keys(v);
+        if (subKeys.length === 0) {
+          out.push(fullPath);
+        } else {
+          flattenStatDataKeys(v, fullPath, out);
+        }
+      } else {
+        out.push(fullPath);
+      }
+    }
+    return out;
+  }
+
+  function computeMvuDeltasByFloor(chatSnapshot, floors, fallbackRecentDeltas = []) {
+    const out = {};
+    if (!Array.isArray(floors) || floors.length === 0) return out;
+    const getFloorStat = f => {
+      const msg = Array.isArray(chatSnapshot) ? chatSnapshot[f] : null;
+      if (!msg || !Array.isArray(msg.variables)) return null;
+      const sw = msg.swipe_id ?? 0;
+      const candidate = msg.variables[sw] || msg.variables[0];
+      return candidate?.stat_data && typeof candidate.stat_data === 'object' ? candidate.stat_data : null;
+    };
+    for (const f of floors) {
+      const curr = getFloorStat(f);
+      if (!curr) continue;
+      let prev = null;
+      for (let p = f - 1; p >= 0; p--) {
+        prev = getFloorStat(p);
+        if (prev) break;
+      }
+      if (prev) {
+        const diffs = computeMvuDeltas(prev, curr).map(d => d?.formatted).filter(Boolean);
+        if (diffs.length > 0) out[f] = diffs;
+      }
+    }
+    if (Object.keys(out).length === 0 && Array.isArray(fallbackRecentDeltas) && fallbackRecentDeltas.length > 0) {
+      const formatted = fallbackRecentDeltas
+        .map(d => (typeof d === 'string' ? d : d?.formatted))
+        .filter(Boolean);
+      if (formatted.length > 0) {
+        out[floors[floors.length - 1]] = formatted;
+      }
+    }
+    return out;
+  }
+
+  function collectEmbeddingIndexRecords(ledger) {
+    if (!ledger || typeof ledger !== 'object') return [];
+    const records = [];
+    for (const obs of ledger.observations || []) {
+      if (!obs || !obs.id || !obs.fact) continue;
+      records.push({ id: obs.id, text: obs.fact });
+    }
+    for (const ep of ledger.epochs || []) {
+      if (!ep || !ep.id) continue;
+      const txt = [ep.title, ep.summary].filter(Boolean).join('：');
+      if (txt) records.push({ id: ep.id, text: txt });
+    }
+    for (const th of ledger.threads || []) {
+      if (!th || !th.id) continue;
+      const txt = [th.title, th.detail].filter(Boolean).join('：');
+      if (txt) records.push({ id: th.id, text: txt });
+    }
+    return records;
+  }
+
+  async function syncEmbeddingIndex(ledger, embeddingRecall, { isBackfill = false, signal } = {}) {
+    if (!ledger || !embeddingRecall || !embeddingRecall.isEnabled()) return;
+    const records = collectEmbeddingIndexRecords(ledger);
+    if (records.length === 0) return;
+    try {
+      const nextStore = await embeddingRecall.indexRecords(records, {
+        existingStore: ledger.embeddingIndex || {},
+        isBackfill,
+        signal,
+      });
+      if (nextStore && typeof nextStore === 'object') {
+        ledger.embeddingIndex = nextStore;
+      }
+    } catch (err) {
+      if (err?.code === 'STRICT_SLOT_HALT' || String(err?.message || '').startsWith('STRICT_SLOT_HALT')) {
+        throw err;
+      }
+      if (err?.name !== 'AbortError' && err?.message !== 'ABORTED_BY_USER') {
+        recordTrace({ kind: 'embedding_index_error', message: err?.message || String(err) });
+      }
+    }
+  }
+
   function getStaticCompileOptions(ledger) {
     const settings = getSettings();
     const budgetTokens =
       settings.budgetPreset === 'custom'
         ? Math.max(1000, Number(settings.customBudgetTokens) || BUDGET_PRESETS.standard)
         : (BUDGET_PRESETS[settings.budgetPreset] || BUDGET_PRESETS.standard);
+    const mvuDedup = settings.mvuDedup !== false;
     return {
       budgetPreset: settings.budgetPreset === 'custom' ? 'standard' : settings.budgetPreset,
       budgetTokens,
       recentWindow: Number(settings.recentWindow) || 12,
-      mvuMirror: ledger?.mvuMirror || null,
+      mvuDedup,
+      mvuMirror: mvuDedup ? (ledger?.mvuMirror || null) : null,
     };
   }
 
@@ -476,13 +587,15 @@ export function createArcLedgerController({
     const deltas = prevStat && currStat ? computeMvuDeltas(prevStat, currStat) : [];
     lastMvuStatData = currStat ? cloneObj(currStat) : null;
 
+    const trackedKeys = Array.isArray(mvuEnv?.trackedKeys) && mvuEnv.trackedKeys.length > 0
+      ? mvuEnv.trackedKeys
+      : (currStat ? flattenStatDataKeys(currStat) : []);
+
     ledger.mvuMirror = {
       detected: Boolean(mvuEnv?.detected),
       source: mvuEnv?.source || 'none',
       statData: currStat || {},
-      trackedKeys: Array.isArray(mvuEnv?.trackedKeys)
-        ? mvuEnv.trackedKeys
-        : (currStat ? Object.keys(currStat) : []),
+      trackedKeys,
       recentDeltas: deltas,
       updatedAt: Date.now(),
     };
@@ -496,8 +609,9 @@ export function createArcLedgerController({
 
     const ctrl = new AbortController();
     inFlightWriteControllers.add(ctrl);
-    const { decisionRouter } = buildEnhancementSlots();
+    const { decisionRouter, embeddingRecall } = buildEnhancementSlots();
     const settings = getSettings();
+    const mvuDeltasByFloor = computeMvuDeltasByFloor(chatSnapshot, floors, ledger.mvuMirror?.recentDeltas);
 
     const task = (async () => {
       try {
@@ -508,6 +622,7 @@ export function createArcLedgerController({
           apiConfig: writeApiCfg,
           nativeRegex: settings.useNativeRegex ? nativeRegexEngine : null,
           cleanerOptions: buildCleanerOptions(),
+          mvuDeltasByFloor,
           decisionRouter,
           expectedSessionToken,
           isBackfill: false,
@@ -545,6 +660,16 @@ export function createArcLedgerController({
           }
         }
 
+        if (
+          res.processedFloors.length > 0 &&
+          embeddingRecall.isEnabled() &&
+          !ctrl.signal.aborted &&
+          ledger === activeLedger &&
+          ledger.sessionToken === expectedSessionToken
+        ) {
+          await syncEmbeddingIndex(ledger, embeddingRecall, { isBackfill: false, signal: ctrl.signal });
+        }
+
         if (!ctrl.signal.aborted && ledger === activeLedger && ledger.sessionToken === expectedSessionToken) {
           await persistLedger(ledger, { immediate: false });
           emitStatusChange();
@@ -567,6 +692,7 @@ export function createArcLedgerController({
   }
 
   async function onChatChanged() {
+    const mySeq = ++chatChangeSeq;
     // Review Focus #2: immediately rotate previous ledger's sessionToken & abort all in-flight writes/recalls
     if (activeLedger) {
       activeLedger.sessionToken = generateShortUid('sess');
@@ -589,7 +715,8 @@ export function createArcLedgerController({
 
     // Ensure settings initialized (and legacy API config migrated on first load)
     getSettings();
-    activeChatId = ctx.chatId || null;
+    const targetChatId = ctx.chatId || null;
+    activeChatId = targetChatId;
 
     if (checkAndApplyGroupSleep(ctx)) {
       activeLedger = null;
@@ -597,13 +724,15 @@ export function createArcLedgerController({
     }
 
     await ensureNativeRegex();
+    if (mySeq !== chatChangeSeq) return activeLedger;
 
     const ref = ctx.chatMetadata?.arc_ledger_ref || null;
     let loadedLedger = null;
 
     if (ref && ref.ledgerId) {
-      const cow = storage.resolveBranchCopyOnWrite(ref, ctx.chatId);
-      const loadRes = await storage.loadLedger(ref, ctx.chatId);
+      const cow = storage.resolveBranchCopyOnWrite(ref, targetChatId);
+      const loadRes = await storage.loadLedger(ref, targetChatId);
+      if (mySeq !== chatChangeSeq) return activeLedger;
       if (loadRes.status === 'conflict') {
         runtimeStatus.conflictState = {
           localLedger: loadRes.localLedger,
@@ -617,13 +746,15 @@ export function createArcLedgerController({
         if (cow.branched) {
           loadedLedger = cloneObj(loadedLedger);
           loadedLedger.ledgerId = cow.ledgerId;
-          loadedLedger.boundChatId = ctx.chatId || '';
+          loadedLedger.boundChatId = targetChatId || '';
         }
       }
     }
 
+    if (mySeq !== chatChangeSeq) return activeLedger;
+
     if (!loadedLedger) {
-      loadedLedger = createEmptyLedger({ boundChatId: ctx.chatId || '' });
+      loadedLedger = createEmptyLedger({ boundChatId: targetChatId || '' });
     }
 
     // Always issue a fresh sessionToken upon entering a chat
@@ -700,7 +831,7 @@ export function createArcLedgerController({
     // Step 2: Schedule non-blocking async Observer on unarchived eligible floors
     const eligibleMax = getEligibleArchiveFloor(activeChat.length);
     const eligiblePending = (water.pendingFloors || []).filter(f => f <= eligibleMax);
-    if (eligiblePending.length > 0 && !backfillPaused) {
+    if (eligiblePending.length > 0 && !backfillPaused && !backfillRunning) {
       scheduleAsyncObserver({
         ledger: activeLedger,
         chatSnapshot: activeChat.slice(),
@@ -838,6 +969,7 @@ export function createArcLedgerController({
       mode: effectiveMode,
       subagentBriefing,
       mvuMirror,
+      options: { mutateHabitCooldown: true },
     });
 
     injectPrompts(ctx, snapshot.text, dynamicRes.text, settings.injectionDepth ?? 1);
@@ -889,8 +1021,9 @@ export function createArcLedgerController({
     const aggregated = { processedFloors: [], skippedBySafety: [], errors: [] };
     const ctrl = new AbortController();
     inFlightWriteControllers.add(ctrl);
-    const { decisionRouter } = buildEnhancementSlots();
+    const { decisionRouter, embeddingRecall } = buildEnhancementSlots();
     const settings = getSettings();
+    const reflectorInterval = Math.max(1, Number(settings.reflectorInterval) || 6);
 
     try {
       for (let i = 0; i < allPending.length; i += Math.max(1, batchSize)) {
@@ -898,6 +1031,7 @@ export function createArcLedgerController({
         if (ledgerRef !== activeLedger || ledgerRef.sessionToken !== expectedSessionToken) break;
 
         const slice = allPending.slice(i, i + Math.max(1, batchSize));
+        const mvuDeltasByFloor = computeMvuDeltasByFloor(chatSnapshot, slice, ledgerRef.mvuMirror?.recentDeltas);
         const res = await runObserverBatch({
           ledger: ledgerRef,
           chat: chatSnapshot,
@@ -905,6 +1039,7 @@ export function createArcLedgerController({
           apiConfig: writeApiCfg,
           nativeRegex: settings.useNativeRegex ? nativeRegexEngine : null,
           cleanerOptions: buildCleanerOptions(),
+          mvuDeltasByFloor,
           decisionRouter,
           expectedSessionToken,
           isBackfill: true,
@@ -920,6 +1055,37 @@ export function createArcLedgerController({
         aggregated.errors.push(...res.errors);
         backfillProgress.processed += slice.length;
         runtimeStatus.backfillProgress = { ...backfillProgress };
+
+        const lastRefl = Number.isInteger(ledgerRef.lastReflectorFloor) ? ledgerRef.lastReflectorFloor : -1;
+        if (
+          res.processedFloors.length > 0 &&
+          ledgerRef.lastArchivedFloor - lastRefl >= reflectorInterval
+        ) {
+          const reflRes = await runDialecticReflector({
+            ledger: ledgerRef,
+            currentFloor: ledgerRef.lastArchivedFloor,
+            apiConfig: writeApiCfg,
+            decisionRouter,
+            staticBudgetTokens: getStaticCompileOptions(ledgerRef).budgetTokens,
+            expectedSessionToken,
+            signal: ctrl.signal,
+          });
+          if (reflRes?.ran && !ctrl.signal.aborted && ledgerRef === activeLedger && ledgerRef.sessionToken === expectedSessionToken) {
+            ledgerRef.lastReflectorFloor = ledgerRef.lastArchivedFloor;
+            ledgerRef.staticPrefixSnapshot = null;
+          }
+        }
+
+        if (
+          res.processedFloors.length > 0 &&
+          embeddingRecall.isEnabled() &&
+          !ctrl.signal.aborted &&
+          ledgerRef === activeLedger &&
+          ledgerRef.sessionToken === expectedSessionToken
+        ) {
+          await syncEmbeddingIndex(ledgerRef, embeddingRecall, { isBackfill: true, signal: ctrl.signal });
+        }
+
         await persistLedger(ledgerRef, { immediate: false });
         emitStatusChange();
       }
@@ -927,6 +1093,14 @@ export function createArcLedgerController({
       inFlightWriteControllers.delete(ctrl);
       backfillRunning = false;
       runtimeStatus.backfillRunning = false;
+      if (ledgerRef === activeLedger && ledgerRef.sessionToken === expectedSessionToken) {
+        const liveCtx = getContext();
+        const liveChat = Array.isArray(liveCtx?.chat) ? liveCtx.chat : chatSnapshot;
+        const postCleaned = cleanChatRange(liveChat, 0, liveChat.length - 1, buildCleanerOptions());
+        const postWater = syncWaterlineWithChat(ledgerRef, postCleaned);
+        runtimeStatus.pendingFloors = postWater.pendingFloors || [];
+        runtimeStatus.dirtyFloors = postWater.dirtyFloors || [];
+      }
       emitStatusChange();
     }
 
@@ -968,6 +1142,15 @@ export function createArcLedgerController({
     const res = truncateFromFloor(activeLedger, cutoff, { mode: 'refill', resetLocked: Boolean(resetLocked) });
     activeLedger.staticPrefixSnapshot = null;
     runtimeStatus.dirtyFloors = runtimeStatus.dirtyFloors.filter(f => f < cutoff);
+    const ctx = getContext();
+    if (ctx && Array.isArray(ctx.chat) && ctx.chat.length > 0) {
+      const cleaned = cleanChatRange(ctx.chat, 0, ctx.chat.length - 1, buildCleanerOptions());
+      const water = syncWaterlineWithChat(activeLedger, cleaned);
+      runtimeStatus.pendingFloors = water.pendingFloors || [];
+      runtimeStatus.dirtyFloors = water.dirtyFloors || [];
+    } else {
+      runtimeStatus.pendingFloors = [];
+    }
     await persistLedger(activeLedger, { immediate: true });
     emitStatusChange();
     return res;
@@ -1013,9 +1196,15 @@ export function createArcLedgerController({
       description: '',
     };
     const mvuResult = activeLedger?.mvuMirror || (ctx ? await detectMVUEnvironment({ chat: ctx.chat, chatMetadata: ctx.chatMetadata }) : null);
+    const worldInfoEntries =
+      Array.isArray(ctx?.worldInfoEntries) && ctx.worldInfoEntries.length > 0
+        ? ctx.worldInfoEntries
+        : (Array.isArray(charObj?.data?.character_book?.entries)
+            ? charObj.data.character_book.entries
+            : []);
     const proposal = await proposeCardSchemas({
       characterCard: charObj,
-      worldInfoEntries: Array.isArray(ctx?.worldInfoEntries) ? ctx.worldInfoEntries : [],
+      worldInfoEntries,
       mvuResult,
       userRequest,
       apiConfig: getEffectiveApiConfig('write'),
@@ -1490,6 +1679,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               <div class="arc-toolbar">
                 <label><input type="checkbox" id="arc-dr-enabled" ${settings.decisionRouterConfig.enabled ? 'checked' : ''}/> 启用决策路由</label>
                 <label><input type="checkbox" id="arc-dr-strict" ${settings.decisionRouterConfig.strictHaltOnError ? 'checked' : ''}/> 严格报错中断发送</label>
+                <select class="arc-select" id="arc-dr-provider">
+                  <option value="auto" ${(settings.decisionRouterConfig.provider || 'auto') === 'auto' ? 'selected' : ''}>provider: auto</option>
+                  <option value="gemini" ${settings.decisionRouterConfig.provider === 'gemini' ? 'selected' : ''}>provider: gemini</option>
+                  <option value="openai" ${settings.decisionRouterConfig.provider === 'openai' ? 'selected' : ''}>provider: openai</option>
+                </select>
               </div>
               <div class="arc-grid-2">
                 <input class="arc-input" id="arc-dr-url" placeholder="Base URL" value="${escapeHtml(settings.decisionRouterConfig.baseUrl || '')}"/>
@@ -1504,6 +1698,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               <div class="arc-toolbar">
                 <label><input type="checkbox" id="arc-emb-enabled" ${settings.embeddingRecallConfig.enabled ? 'checked' : ''}/> 启用向量召回</label>
                 <label><input type="checkbox" id="arc-emb-strict" ${settings.embeddingRecallConfig.strictHaltOnError ? 'checked' : ''}/> 严格报错中断发送</label>
+                <select class="arc-select" id="arc-emb-provider">
+                  <option value="auto" ${(settings.embeddingRecallConfig.provider || 'gemini') === 'auto' ? 'selected' : ''}>provider: auto</option>
+                  <option value="gemini" ${(settings.embeddingRecallConfig.provider || 'gemini') === 'gemini' ? 'selected' : ''}>provider: gemini</option>
+                  <option value="openai" ${settings.embeddingRecallConfig.provider === 'openai' ? 'selected' : ''}>provider: openai</option>
+                </select>
               </div>
               <div class="arc-grid-2">
                 <input class="arc-input" id="arc-emb-url" placeholder="Base URL" value="${escapeHtml(settings.embeddingRecallConfig.baseUrl || '')}"/>
@@ -1551,8 +1750,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               <option value="ALL">全部框架 (frame)</option>
               <option value="present" ${obsFrameFilter === 'present' ? 'selected' : ''}>present</option>
               <option value="flashback" ${obsFrameFilter === 'flashback' ? 'selected' : ''}>flashback</option>
+              <option value="dream" ${obsFrameFilter === 'dream' ? 'selected' : ''}>dream</option>
               <option value="hypothetical" ${obsFrameFilter === 'hypothetical' ? 'selected' : ''}>hypothetical</option>
-              <option value="rumor" ${obsFrameFilter === 'rumor' ? 'selected' : ''}>rumor</option>
+              <option value="ooc" ${obsFrameFilter === 'ooc' ? 'selected' : ''}>ooc</option>
             </select>
             <input class="arc-input" id="arc-obs-known" placeholder="按知情者 ID 筛选..." value="${escapeHtml(obsKnownFilter)}"/>
             <button class="arc-btn primary" id="arc-add-obs">＋ 新增观察</button>
@@ -1599,7 +1799,57 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           </div>
         `;
       } else if (activeTab === 'peers') {
-        const tiers = ['core', 'recurring', 'transient', 'dormant'];
+        const activeTiers = ['core', 'recurring', 'transient'];
+        const activePeers = peersArr.filter(p => p.status !== 'dormant' && p.status !== 'deceased' && p.status !== 'merged');
+        const dormantPeers = peersArr.filter(p => p.status === 'dormant');
+        const deceasedPeers = peersArr.filter(p => p.status === 'deceased');
+        const renderPeerCard = p => `
+          <div style="border-top:1px solid rgba(148,163,184,0.15);padding-top:8px;margin-top:8px;">
+            <div class="arc-toolbar">
+              <strong>${escapeHtml(p.name)}</strong>
+              <span class="arc-tag muted">${escapeHtml(p.id)}</span>
+              ${p.status === 'deceased' ? '<span class="arc-tag danger">deceased</span>' : ''}
+              ${p.status === 'dormant' ? '<span class="arc-tag muted">dormant</span>' : ''}
+              <span class="arc-tag">${escapeHtml((p.aliases || []).join(' / ') || '无别名')}</span>
+              <select class="arc-select arc-peer-tier" data-id="${escapeHtml(p.id)}">
+                ${activeTiers.map(t => `<option value="${t}" ${(p.tier || 'recurring') === t ? 'selected' : ''}>${t}</option>`).join('')}
+              </select>
+              <button class="arc-btn arc-peer-lock" data-id="${escapeHtml(p.id)}">${p.userLocked ? '🔓 解除P0锁' : '🔒 字段P0锁'}</button>
+            </div>
+            <div class="arc-grid-2">
+              <input class="arc-input arc-peer-summary" data-id="${escapeHtml(p.id)}" placeholder="人物概述 (summary)" value="${escapeHtml(p.summary || '')}"/>
+              <input class="arc-input arc-peer-mindset" data-id="${escapeHtml(p.id)}" placeholder="当前心态 (currentMindset)" value="${escapeHtml(p.currentMindset || '')}"/>
+            </div>
+            <div class="arc-muted" style="margin-top:4px;">
+              认知视界 (Epistemic): ${(p.epistemicNotes || []).map(n => escapeHtml(n.text || n)).join(' ； ') || '暂无特殊认知盲区'}
+            </div>
+          </div>
+        `;
+        const peerSectionsHtml = [
+          ...activeTiers.map(tier => {
+            const list = activePeers.filter(p => (p.tier || 'recurring') === tier);
+            if (list.length === 0) return '';
+            return `
+              <div class="arc-card">
+                <div class="arc-card-title"><span>人物分层：${tier.toUpperCase()} (${list.length})</span></div>
+                ${list.map(renderPeerCard).join('')}
+              </div>
+            `;
+          }),
+          dormantPeers.length > 0 ? `
+            <div class="arc-card">
+              <div class="arc-card-title"><span>休眠人物：DORMANT (${dormantPeers.length})</span></div>
+              ${dormantPeers.map(renderPeerCard).join('')}
+            </div>
+          ` : '',
+          deceasedPeers.length > 0 ? `
+            <div class="arc-card">
+              <div class="arc-card-title"><span>已故人物：DECEASED (${deceasedPeers.length})</span></div>
+              ${deceasedPeers.map(renderPeerCard).join('')}
+            </div>
+          ` : '',
+        ].filter(Boolean).join('');
+
         body.innerHTML = `
           <div class="arc-card">
             <div class="arc-card-title"><span>🔀 一键合并别名角色 (Peer Alias Merge)</span></div>
@@ -1617,35 +1867,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             </div>
           </div>
 
-          ${tiers.map(tier => {
-            const list = peersArr.filter(p => (p.tier || 'recurring') === tier);
-            if (list.length === 0) return '';
-            return `
-              <div class="arc-card">
-                <div class="arc-card-title"><span>人物分层：${tier.toUpperCase()} (${list.length})</span></div>
-                ${list.map(p => `
-                  <div style="border-top:1px solid rgba(148,163,184,0.15);padding-top:8px;margin-top:8px;">
-                    <div class="arc-toolbar">
-                      <strong>${escapeHtml(p.name)}</strong>
-                      <span class="arc-tag muted">${escapeHtml(p.id)}</span>
-                      <span class="arc-tag">${escapeHtml((p.aliases || []).join(' / ') || '无别名')}</span>
-                      <select class="arc-select arc-peer-tier" data-id="${escapeHtml(p.id)}">
-                        ${tiers.map(t => `<option value="${t}" ${p.tier === t ? 'selected' : ''}>${t}</option>`).join('')}
-                      </select>
-                      <button class="arc-btn arc-peer-lock" data-id="${escapeHtml(p.id)}">${p.userLocked ? '🔓 解除P0锁' : '🔒 字段P0锁'}</button>
-                    </div>
-                    <div class="arc-grid-2">
-                      <input class="arc-input arc-peer-mask" data-id="${escapeHtml(p.id)}" placeholder="表层姿态 (surfaceMask)" value="${escapeHtml(p.surfaceMask || '')}"/>
-                      <input class="arc-input arc-peer-desire" data-id="${escapeHtml(p.id)}" placeholder="底层诉求 (coreDesire)" value="${escapeHtml(p.coreDesire || '')}"/>
-                    </div>
-                    <div class="arc-muted" style="margin-top:4px;">
-                      认知视界 (Epistemic): ${(p.epistemicNotes || []).map(n => escapeHtml(n.text || n)).join(' ； ') || '暂无特殊认知盲区'}
-                    </div>
-                  </div>
-                `).join('')}
-              </div>
-            `;
-          }).join('') || '<div class="arc-card arc-muted">暂无人物档案。</div>'}
+          ${peerSectionsHtml || '<div class="arc-card arc-muted">暂无人物档案。</div>'}
 
           <div class="arc-card">
             <div class="arc-card-title"><span>🕸️ 有向关系网 (User↔NPC & NPC↔NPC · ${(ledger.relations || []).length})</span></div>
@@ -1726,7 +1948,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             <div class="arc-card">
               <div class="arc-card-title"><span>📊 MVU 只读镜像（含 Delta 去重）</span></div>
               <div class="arc-muted">状态: ${mvu.detected ? `✅ 已接入 (${escapeHtml(mvu.source)})` : '未检测到 MVU'}</div>
-              <div class="arc-muted" style="margin-top:4px;">近期 Delta: ${escapeHtml((mvu.recentDeltas || []).slice(0, 4).join(' | ') || '无变化')}</div>
+              <div class="arc-muted" style="margin-top:4px;">近期 Delta: ${escapeHtml((mvu.recentDeltas || []).slice(0, 4).map(d => (typeof d === 'string' ? d : (d?.formatted ?? (d?.path ? `${d.path}: ${d.before ?? ''} -> ${d.after ?? ''}` : JSON.stringify(d))))).join(' | ') || '无变化')}</div>
             </div>
           </div>
 
@@ -1765,6 +1987,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               <div class="arc-card-title">
                 <span>📋 ${escapeHtml(schema.name || tid)} <span class="arc-tag muted">${escapeHtml(tid)}</span></span>
                 <div style="display:flex;gap:6px;">
+                  <button class="arc-btn arc-tbl-add-col" data-tid="${escapeHtml(tid)}">＋ 加一列</button>
                   <button class="arc-btn arc-tbl-add-row" data-tid="${escapeHtml(tid)}">＋ 加一行</button>
                   <button class="arc-btn danger arc-tbl-del" data-tid="${escapeHtml(tid)}">删除表</button>
                 </div>
@@ -1772,7 +1995,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               <table class="arc-table">
                 <thead>
                   <tr>
-                    ${cols.map(c => `<th>${escapeHtml(c.label || c.key)}</th>`).join('')}
+                    ${cols.map(c => `<th>${escapeHtml(c.label || c.key)}${c.key !== pk ? ` <button class="arc-btn danger arc-tbl-del-col" data-tid="${escapeHtml(tid)}" data-col="${escapeHtml(c.key)}" style="padding:0 4px;font-size:10px;" title="删除此列">×</button>` : ''}</th>`).join('')}
                     <th>操作</th>
                   </tr>
                 </thead>
@@ -1916,6 +2139,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           decisionRouterConfig: {
             enabled: Boolean(backdrop.querySelector('#arc-dr-enabled')?.checked),
             strictHaltOnError: Boolean(backdrop.querySelector('#arc-dr-strict')?.checked),
+            provider: backdrop.querySelector('#arc-dr-provider')?.value || 'auto',
             baseUrl: backdrop.querySelector('#arc-dr-url')?.value?.trim() || '',
             model: backdrop.querySelector('#arc-dr-model')?.value?.trim() || '',
             apiKey: backdrop.querySelector('#arc-dr-key')?.value?.trim() || '',
@@ -1923,6 +2147,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           embeddingRecallConfig: {
             enabled: Boolean(backdrop.querySelector('#arc-emb-enabled')?.checked),
             strictHaltOnError: Boolean(backdrop.querySelector('#arc-emb-strict')?.checked),
+            provider: backdrop.querySelector('#arc-emb-provider')?.value || 'gemini',
             baseUrl: backdrop.querySelector('#arc-emb-url')?.value?.trim() || '',
             model: backdrop.querySelector('#arc-emb-model')?.value?.trim() || '',
             apiKey: backdrop.querySelector('#arc-emb-key')?.value?.trim() || '',
@@ -1997,6 +2222,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           userLocked: true,
           verifiedQuotes: [],
         });
+        cur.staticPrefixSnapshot = null;
         await controller.saveActiveLedger({ immediate: true });
         render();
       });
@@ -2007,6 +2233,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           if (item) {
             item.fact = inp.value;
             item.userLocked = true;
+            cur.staticPrefixSnapshot = null;
             await controller.saveActiveLedger({ immediate: false });
           }
         });
@@ -2017,6 +2244,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           const item = cur?.observations?.find(o => o.id === btn.dataset.id);
           if (item) {
             item.pinned = !item.pinned;
+            cur.staticPrefixSnapshot = null;
             await controller.saveActiveLedger({ immediate: false });
             render();
           }
@@ -2028,6 +2256,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           const item = cur?.observations?.find(o => o.id === btn.dataset.id);
           if (item) {
             item.userLocked = !item.userLocked;
+            cur.staticPrefixSnapshot = null;
             await controller.saveActiveLedger({ immediate: false });
             render();
           }
@@ -2047,6 +2276,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         const cur = controller.getActiveLedger();
         if (cur && src && dst && src !== dst) {
           mergePeerAliases(cur, src, dst);
+          cur.staticPrefixSnapshot = null;
           await controller.saveActiveLedger({ immediate: true });
           render();
         }
@@ -2055,26 +2285,29 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         sel.addEventListener('change', async () => {
           const cur = controller.getActiveLedger();
           if (cur) {
-            setEntityFieldLock(cur, 'peer', sel.dataset.id, 'tier', sel.value, { lock: true });
+            setEntityFieldLock(cur, 'peer', sel.dataset.id, 'tier', sel.value, { locked: true });
+            cur.staticPrefixSnapshot = null;
             await controller.saveActiveLedger({ immediate: false });
             render();
           }
         });
       });
-      backdrop.querySelectorAll('.arc-peer-mask').forEach(inp => {
+      backdrop.querySelectorAll('.arc-peer-summary').forEach(inp => {
         inp.addEventListener('change', async () => {
           const cur = controller.getActiveLedger();
           if (cur) {
-            setEntityFieldLock(cur, 'peer', inp.dataset.id, 'surfaceMask', inp.value, { lock: true });
+            setEntityFieldLock(cur, 'peer', inp.dataset.id, 'summary', inp.value, { locked: true });
+            cur.staticPrefixSnapshot = null;
             await controller.saveActiveLedger({ immediate: false });
           }
         });
       });
-      backdrop.querySelectorAll('.arc-peer-desire').forEach(inp => {
+      backdrop.querySelectorAll('.arc-peer-mindset').forEach(inp => {
         inp.addEventListener('change', async () => {
           const cur = controller.getActiveLedger();
           if (cur) {
-            setEntityFieldLock(cur, 'peer', inp.dataset.id, 'coreDesire', inp.value, { lock: true });
+            setEntityFieldLock(cur, 'peer', inp.dataset.id, 'currentMindset', inp.value, { locked: true });
+            cur.staticPrefixSnapshot = null;
             await controller.saveActiveLedger({ immediate: false });
           }
         });
@@ -2085,6 +2318,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           const p = cur?.peers?.[btn.dataset.id];
           if (p) {
             p.userLocked = !p.userLocked;
+            cur.staticPrefixSnapshot = null;
             await controller.saveActiveLedger({ immediate: false });
             render();
           }
@@ -2094,7 +2328,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         inp.addEventListener('change', async () => {
           const cur = controller.getActiveLedger();
           if (cur) {
-            setEntityFieldLock(cur, 'relation', inp.dataset.id, 'label', inp.value, { lock: true });
+            setEntityFieldLock(cur, 'relation', inp.dataset.id, 'label', inp.value, { locked: true });
+            cur.staticPrefixSnapshot = null;
             await controller.saveActiveLedger({ immediate: false });
           }
         });
@@ -2105,6 +2340,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           const r = cur?.relations?.find(x => x.id === btn.dataset.id);
           if (r) {
             r.userLocked = !r.userLocked;
+            cur.staticPrefixSnapshot = null;
             await controller.saveActiveLedger({ immediate: false });
             render();
           }
@@ -2132,6 +2368,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           fieldLockFloors: {},
           userLocked: true,
         });
+        cur.staticPrefixSnapshot = null;
         await controller.saveActiveLedger({ immediate: true });
         render();
       });
@@ -2142,6 +2379,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           if (t) {
             t.status = sel.value;
             t.userLocked = true;
+            cur.staticPrefixSnapshot = null;
             await controller.saveActiveLedger({ immediate: false });
             render();
           }
@@ -2153,6 +2391,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           const t = cur?.threads?.find(x => x.id === btn.dataset.id);
           if (t) {
             t.userLocked = !t.userLocked;
+            cur.staticPrefixSnapshot = null;
             await controller.saveActiveLedger({ immediate: false });
             render();
           }
@@ -2229,6 +2468,43 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         }
         render();
       });
+      backdrop.querySelectorAll('.arc-tbl-add-col').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const cur = controller.getActiveLedger();
+          const tbl = cur?.customTables?.[btn.dataset.tid];
+          if (!cur || !tbl?.schema) return;
+          const rawLabel = prompt('请输入新列名（如：境界、备注）：');
+          const label = String(rawLabel || '').trim();
+          if (!label) return;
+          const baseKey = label.toLowerCase().replace(/[^a-z0-9_\u4e00-\u9fff]+/g, '_').replace(/^_+|_+$/g, '') || generateShortUid('col');
+          const cols = Array.isArray(tbl.schema.columns) ? [...tbl.schema.columns] : [];
+          let key = baseKey;
+          let suffix = 2;
+          while (cols.some(c => c.key === key)) {
+            key = `${baseKey}_${suffix++}`;
+          }
+          cols.push({ key, label });
+          upsertCustomTableSchema(cur, { ...tbl.schema, columns: cols });
+          cur.staticPrefixSnapshot = null;
+          await controller.saveActiveLedger({ immediate: true });
+          render();
+        });
+      });
+      backdrop.querySelectorAll('.arc-tbl-del-col').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const cur = controller.getActiveLedger();
+          const tbl = cur?.customTables?.[btn.dataset.tid];
+          if (!cur || !tbl?.schema) return;
+          const colKey = btn.dataset.col;
+          const pk = tbl.schema.primaryKey || tbl.schema.columns?.[0]?.key || 'id';
+          if (!colKey || colKey === pk) return;
+          const nextCols = (tbl.schema.columns || []).filter(c => c.key !== colKey);
+          upsertCustomTableSchema(cur, { ...tbl.schema, columns: nextCols });
+          cur.staticPrefixSnapshot = null;
+          await controller.saveActiveLedger({ immediate: true });
+          render();
+        });
+      });
       backdrop.querySelectorAll('.arc-tbl-add-row').forEach(btn => {
         btn.addEventListener('click', async () => {
           const cur = controller.getActiveLedger();
@@ -2237,6 +2513,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           const pk = tbl.schema.primaryKey || tbl.schema.columns?.[0]?.key || 'id';
           const newRow = { [pk]: `新条目_${generateShortUid('r').slice(-4)}` };
           upsertCustomTableRow(cur, btn.dataset.tid, newRow, { fromUser: true });
+          cur.staticPrefixSnapshot = null;
           await controller.saveActiveLedger({ immediate: false });
           render();
         });
@@ -2246,6 +2523,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           const cur = controller.getActiveLedger();
           if (!cur) return;
           deleteCustomTableSchema(cur, btn.dataset.tid);
+          cur.staticPrefixSnapshot = null;
           await controller.saveActiveLedger({ immediate: true });
           render();
         });

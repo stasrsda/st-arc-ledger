@@ -656,7 +656,10 @@ async function executeSearchLedger(ledger, args, { embeddingRecall, decisionRout
           });
         }
       }
-    } catch {
+    } catch (err) {
+      if (err?.code === 'STRICT_SLOT_HALT' || String(err?.message || '').startsWith('STRICT_SLOT_HALT')) {
+        throw err;
+      }
       // Degrade gracefully to lexical results if embedding recall throws
     }
   }
@@ -683,7 +686,10 @@ async function executeSearchLedger(ledger, args, { embeddingRecall, decisionRout
       const reranked = applyRerankResult(sortedCandidates, rerankRes);
       sortedCandidates = reranked.candidates;
       usedDecisionRerank = reranked.applied;
-    } catch {
+    } catch (err) {
+      if (err?.code === 'STRICT_SLOT_HALT' || String(err?.message || '').startsWith('STRICT_SLOT_HALT')) {
+        throw err;
+      }
       // Degrade gracefully if decision router throws
     }
   }
@@ -1036,6 +1042,9 @@ export function createReadTools({
         durationMs,
         resultSummary: { ok: false, error: errorMsg },
       });
+      if (err?.code === 'STRICT_SLOT_HALT' || String(err?.message || '').startsWith('STRICT_SLOT_HALT')) {
+        throw err;
+      }
       return JSON.stringify({ error: errorMsg });
     }
   }

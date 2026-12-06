@@ -201,7 +201,20 @@ function parseEmbeddingVectors(provider, data, expectedCount, status, rawText) {
  * @param {object} [deps]
  */
 export function createEmbeddingRecall(config = {}, { fetchImpl, onError, backoffBaseMs } = {}) {
-  const cfg = { ...DEFAULT_EMBEDDING_RECALL_CONFIG, ...(config || {}) };
+  const rawCfg = config && typeof config === 'object' ? config : {};
+  const provider = rawCfg.provider === 'openai'
+    ? 'openai'
+    : (rawCfg.provider || DEFAULT_EMBEDDING_RECALL_CONFIG.provider);
+  const defaultModel = provider === 'openai'
+    ? 'text-embedding-3-small'
+    : DEFAULT_EMBEDDING_RECALL_CONFIG.model;
+  const resolvedModel = String(rawCfg.model || '').trim() || defaultModel;
+  const cfg = {
+    ...DEFAULT_EMBEDDING_RECALL_CONFIG,
+    ...rawCfg,
+    provider,
+    model: resolvedModel,
+  };
 
   const isEnabled = () => Boolean(cfg.enabled);
 

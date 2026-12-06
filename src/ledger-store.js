@@ -1006,6 +1006,13 @@ export function applyObserverDelta(ledger, floor, delta = {}, options = {}) {
 
     const patch = { ...sig };
     if (patch.status && !VALID_PEER_STATUSES.has(patch.status)) delete patch.status;
+    if (patch.tier !== undefined) {
+      const nextRank = TIER_RANK[patch.tier];
+      const currRank = TIER_RANK[existing.tier] ?? 0;
+      if (nextRank === undefined || nextRank <= currRank) {
+        delete patch.tier;
+      }
+    }
     applyUnlockedFields(existing, patch, ['name', 'tier', 'status', 'currentLocationId', 'summary', 'currentMindset']);
 
     if (!isFieldLocked(existing, 'aliases') && Array.isArray(sig.aliases)) {

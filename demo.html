@@ -258,16 +258,17 @@
           pinned: true,
           verifiedQuotes: [{ speaker: 'peer_su', text: '别靠太近，各走各的路。', verified: true }],
         }],
-        peers: [{
+        peerSignals: [{
           id: 'peer_su',
           name: '苏清寒',
           aliases: ['清寒', '苏师姐'],
           tier: 'core',
-          surfaceMask: '清冷疏离、嘴硬不示弱',
-          coreDesire: '渴望被真诚对待却害怕亏欠',
-          inScene: true,
+          summary: '清冷疏离、嘴硬不示弱的剑修',
+          currentMindset: '戒备疏离，渴望被真诚对待却害怕亏欠',
         }],
-        sceneState: { storyTime: '暴雨夜', location: '荒山破庙', presentPeers: ['peer_su', 'user'], atmosphere: '微凉紧张' },
+        worldUpdates: {
+          sceneState: { storyTime: '暴雨夜', location: '荒山破庙', presentPeers: ['peer_su', 'user'], atmosphere: '微凉紧张' },
+        },
       }, { floorFingerprint: { len: mockCtx.chat[0].swipes[0].length, hash: 'f0' } });
 
       applyObserverDelta(ledger, 2, {
