@@ -1837,7 +1837,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       return banners.join('');
     };
 
-    const render = () => {
+    const render = ({ resetScroll = false } = {}) => {
+      const prevScrollTop = resetScroll ? 0 : (backdrop.querySelector('#arc-tab-content')?.scrollTop || 0);
       const ctx = globalThis?.SillyTavern?.getContext?.() || null;
       const settings = controller.getSettings();
       const status = controller.getRuntimeStatus();
@@ -2668,6 +2669,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         `;
       }
 
+      if (prevScrollTop > 0 && body) {
+        body.scrollTop = prevScrollTop;
+      }
+
       // Bind common modal & banner handlers
       backdrop.querySelector('#arc-close-modal')?.addEventListener('click', () => {
         if (activeTab === 'overview') saveOverviewForm();
@@ -2681,7 +2686,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         btn.addEventListener('click', () => {
           if (activeTab === 'overview') saveOverviewForm();
           activeTab = btn.dataset.tab;
-          render();
+          render({ resetScroll: true });
         });
       });
 
