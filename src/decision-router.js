@@ -689,12 +689,12 @@ export function createDecisionRouter(config = {}, { fetchImpl, onError, backoffB
         nativeQuestions[`cand_${c.id}`] = {
           type: 'score',
           instructions: `How strongly does this turn resonate with memory candidate [${c.id}]: ${c.text.slice(0, 260)}?`,
-          criteria: {
-            0: 'Unrelated to this turn.',
-            1: 'Weakly or tangentially related.',
-            2: 'Clearly relevant context or emotional resonance.',
-            3: 'Directly triggered subtext, promise, or must-recall memory.',
-          },
+          criteria: [
+            'Unrelated to this turn.',
+            'Weakly or tangentially related.',
+            'Clearly relevant context or emotional resonance.',
+            'Directly triggered subtext, promise, or must-recall memory.',
+          ],
         };
       }
 
@@ -868,12 +868,12 @@ export function createDecisionRouter(config = {}, { fetchImpl, onError, backoffB
         rerankQuestions[`cand_${c.id}`] = {
           type: 'score',
           instructions: `How relevant is archived memory [${c.id}]: ${c.text.slice(0, 260)} to the query context?`,
-          criteria: {
-            0: 'Irrelevant.',
-            1: 'Slightly related.',
-            2: 'Relevant background.',
-            3: 'Highly relevant or directly answers the subtext/query.',
-          },
+          criteria: [
+            'Irrelevant.',
+            'Slightly related.',
+            'Relevant background.',
+            'Highly relevant or directly answers the subtext/query.',
+          ],
         };
       }
 
