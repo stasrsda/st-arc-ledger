@@ -1,0 +1,941 @@
+/**
+ * ArcLedger v2 Async Observer & Restrained Dialectic Reflector
+ *
+ * Pure Vanilla ES Module (zero build step, zero third-party dependencies).
+ *
+ * Enforces:
+ * - Review Focus #3a: Quote verification against cleaned floor text, strict
+ *   non-present (dream/flashback/hypothetical/ooc) guard on worldState/customTables,
+ *   and safety-refusal/empty-output isolation via detectSafetyRefusal before JSON parsing.
+ * - Review Focus #3b: Strict per-peer input isolation via buildPerPeerVisibleInput,
+ *   restrained `no_new_anomaly` path without synthetic drama, anti-purple-prose prompt,
+ *   and non-destructive Epoch compaction (archived: true, never deleted).
+ * - Pre-flight Ruling 3: Optional duck-typed decisionRouter.auditWriteDraft hook.
+ * - Pre-flight Ruling 5: returnRawChoice: true on all callSecondaryLLM calls so
+ *   detectSafetyRefusal runs before parseRobustJson.
+ */
+
+import { cleanChatRange } from './regex-cleaner.js';
+import {
+  annotateMessagesForExtraction,
+  verifyAndResolveQuotes,
+  computeFingerprint,
+  normalizeTextForCompare,
+} from './message-key.js';
+import { estimateTokens } from './local-search.js';
+import {
+  callSecondaryLLM,
+  parseRobustJson,
+  detectSafetyRefusal,
+} from './llm-agents.js';
+import {
+  applyObserverDelta,
+  applyReflectorUpdate,
+} from './ledger-store.js';
+
+const VALID_FRAMES = new Set(['present', 'flashback', 'dream', 'hypothetical', 'ooc']);
+const NON_PRESENT_FRAMES = new Set(['flashback', 'dream', 'hypothetical', 'ooc']);
+const DEFAULT_OBSERVER_BATCH_SIZE = 5;
+const DEFAULT_STATIC_BUDGET_TOKENS = 18000;
+const DEFAULT_EPOCH_TRIGGER_RATIO = 0.55;
+
+function deepClone(value) {
+  if (value === null || typeof value !== 'object') return value;
+  if (typeof structuredClone === 'function') {
+    try {
+      return structuredClone(value);
+    } catch {
+      // Fallback for non-structured-cloneable values
+    }
+  }
+  return JSON.parse(JSON.stringify(value));
+}
+
+function isSessionTokenStale(ledger, expectedSessionToken) {
+  return Boolean(
+    expectedSessionToken !== undefined &&
+    expectedSessionToken !== null &&
+    ledger?.sessionToken &&
+    expectedSessionToken !== ledger.sessionToken,
+  );
+}
+
+function resolveCanonicalPeerId(ledger, peerId) {
+  if (!peerId || typeof peerId !== 'string') return peerId;
+  let cur = peerId;
+  const visited = new Set();
+  while (ledger?.peers?.[cur]?.status === 'merged' && ledger.peers[cur].mergedInto) {
+    if (visited.has(cur)) break;
+    visited.add(cur);
+    cur = ledger.peers[cur].mergedInto;
+  }
+  return cur;
+}
+
+function isSafetyOrEmptyChoice(rawChoice) {
+  const content = typeof rawChoice?.content === 'string' ? rawChoice.content : '';
+  const toolCalls = Array.isArray(rawChoice?.toolCalls) ? rawChoice.toolCalls : [];
+  const trimmed = content.trim();
+
+  if (!trimmed && toolCalls.length === 0) {
+    return { blocked: true, reason: 'empty_output' };
+  }
+
+  const refusal = detectSafetyRefusal(content);
+  if (refusal?.refused) {
+    return { blocked: true, reason: refusal.matchedPattern || 'safety_refusal' };
+  }
+
+  if (
+    rawChoice?.finishReason === 'content_filter' &&
+    !trimmed.startsWith('{') &&
+    !/^```(?:json)?\s*\{/i.test(trimmed)
+  ) {
+    return { blocked: true, reason: 'content_filter' };
+  }
+
+  return { blocked: false };
+}
+
+async function invokeAuditedLLM({
+  role,
+  systemPrompt,
+  userPrompt,
+  apiConfig,
+  signal,
+  expectedSessionToken,
+  ledger,
+}) {
+  if (isSessionTokenStale(ledger, expectedSessionToken)) {
+    return { stale: true };
+  }
+
+  let rawChoice;
+  try {
+    rawChoice = await callSecondaryLLM({
+      role,
+      systemPrompt,
+      userPrompt,
+      apiConfig,
+      signal,
+      returnRawChoice: true,
+      raceGuard: () => !isSessionTokenStale(ledger, expectedSessionToken),
+    });
+  } catch (err) {
+    if (err?.message === 'RACE_GUARD_ABORTED' || isSessionTokenStale(ledger, expectedSessionToken)) {
+      return { stale: true };
+    }
+    throw err;
+  }
+
+  if (isSessionTokenStale(ledger, expectedSessionToken)) {
+    return { stale: true };
+  }
+
+  const safetyCheck = isSafetyOrEmptyChoice(rawChoice);
+  if (safetyCheck.blocked) {
+    return { skippedBySafety: true, reason: safetyCheck.reason };
+  }
+
+  const parsed = parseRobustJson(rawChoice.content);
+  return { parsed, rawChoice };
+}
+
+function verifyObservationQuotes(obs, floorItem, floorSentenceMap, perFloorItemsByUid) {
+  const verifiedQuotes = [];
+  const seenKeys = new Set();
+
+  const pushUniqueQuote = (q) => {
+    const norm = normalizeTextForCompare(q.text);
+    if (!norm) return;
+    const key = `${q.verified ? '1' : '0'}::${norm}`;
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    verifiedQuotes.push(q);
+  };
+
+  if (Array.isArray(obs?.quotes)) {
+    for (const entry of obs.quotes) {
+      if (entry == null) continue;
+      const entrySpeaker = typeof entry === 'object' ? entry.speaker : undefined;
+      const entryText = typeof entry === 'string' ? entry : String(entry?.text ?? '');
+      const res = verifyAndResolveQuotes([entry], floorSentenceMap, perFloorItemsByUid);
+      if (res.verifiedQuotes.length > 0) {
+        for (const vq of res.verifiedQuotes) {
+          pushUniqueQuote({
+            speaker: entrySpeaker || vq.speaker || floorItem.speaker,
+            text: vq.text,
+            floor: floorItem.floor,
+            verified: true,
+            via: vq.via,
+          });
+        }
+      } else if (entryText.trim()) {
+        pushUniqueQuote({
+          speaker: entrySpeaker || floorItem.speaker,
+          text: entryText.trim(),
+          floor: floorItem.floor,
+          verified: false,
+          via: 'unverified',
+        });
+      }
+    }
+  }
+
+  const rawRefs = Array.isArray(obs?.quoteRefs)
+    ? obs.quoteRefs
+    : (Array.isArray(obs?.quote_refs) ? obs.quote_refs : []);
+
+  if (rawRefs.length > 0) {
+    const refRes = verifyAndResolveQuotes(rawRefs, floorSentenceMap, perFloorItemsByUid);
+    for (const vq of refRes.verifiedQuotes) {
+      pushUniqueQuote({
+        speaker: vq.speaker || floorItem.speaker,
+        text: vq.text,
+        floor: floorItem.floor,
+        verified: true,
+        via: vq.via,
+      });
+    }
+  }
+
+  return verifiedQuotes;
+}
+
+function normalizeFrame(rawFrame, fallback = 'present') {
+  if (typeof rawFrame === 'string') {
+    const trimmed = rawFrame.trim().toLowerCase();
+    if (VALID_FRAMES.has(trimmed)) return trimmed;
+  }
+  return fallback;
+}
+
+function enforceNonPresentGuard(draft) {
+  const rawObs = Array.isArray(draft.observations) ? draft.observations : [];
+  const draftNonPresent = NON_PRESENT_FRAMES.has(draft.frame);
+  const allObsNonPresent = rawObs.length > 0 && rawObs.every(o => NON_PRESENT_FRAMES.has(o.frame));
+  if (draftNonPresent || allObsNonPresent) {
+    delete draft.worldUpdates;
+    delete draft.customTableOps;
+  }
+  return draft;
+}
+
+function normalizeFloorDraft(rawDelta, floorItem, floorSentenceMap, perFloorItemsByUid) {
+  const safe = rawDelta && typeof rawDelta === 'object' ? rawDelta : {};
+  const frame = normalizeFrame(safe.frame, 'present');
+
+  const rawObs = Array.isArray(safe.observations)
+    ? safe.observations
+    : (Array.isArray(safe.observations_add) ? safe.observations_add : []);
+
+  const observations = rawObs
+    .filter(o => o && typeof o === 'object')
+    .map(o => {
+      const obsFrame = normalizeFrame(o.frame, frame);
+      const verifiedQuotes = verifyObservationQuotes(o, floorItem, floorSentenceMap, perFloorItemsByUid);
+      return {
+        ...o,
+        frame: obsFrame,
+        knownBy: Array.isArray(o.knownBy) ? [...o.knownBy] : ['user'],
+        verifiedQuotes,
+      };
+    });
+
+  const draft = {
+    frame,
+    peerSignals: Array.isArray(safe.peerSignals)
+      ? deepClone(safe.peerSignals)
+      : (Array.isArray(safe.peer_signals) ? deepClone(safe.peer_signals) : []),
+    observations,
+    relations: Array.isArray(safe.relations) ? deepClone(safe.relations) : [],
+    threads: Array.isArray(safe.threads)
+      ? deepClone(safe.threads)
+      : (Array.isArray(safe.threadsUpsert) ? deepClone(safe.threadsUpsert) : []),
+  };
+
+  if (safe.worldUpdates || safe.world_updates) {
+    draft.worldUpdates = deepClone(safe.worldUpdates || safe.world_updates);
+  }
+  if (safe.customTableOps || safe.custom_table_ops) {
+    draft.customTableOps = deepClone(safe.customTableOps || safe.custom_table_ops);
+  }
+
+  return enforceNonPresentGuard(draft);
+}
+
+async function consultDecisionRouter({
+  decisionRouter,
+  floorText,
+  draft,
+  presentPeers,
+  isBackfill,
+  signal,
+}) {
+  if (
+    !decisionRouter ||
+    typeof decisionRouter.isEnabled !== 'function' ||
+    !decisionRouter.isEnabled() ||
+    typeof decisionRouter.auditWriteDraft !== 'function'
+  ) {
+    return { proceed: true, draft };
+  }
+
+  const auditRes = await decisionRouter.auditWriteDraft({
+    floorText,
+    draft: deepClone(draft),
+    presentPeers: Array.isArray(presentPeers) ? [...presentPeers] : [],
+    isBackfill: Boolean(isBackfill),
+    signal,
+  });
+
+  if (!auditRes || auditRes.fallback === true) {
+    return { proceed: true, draft };
+  }
+
+  if (auditRes.ok === false) {
+    return {
+      proceed: false,
+      rejectReason: auditRes.rejectReason || 'rejected_by_decision_router',
+    };
+  }
+
+  const audited = deepClone(draft);
+  if (typeof auditRes.frame === 'string' && VALID_FRAMES.has(auditRes.frame.trim().toLowerCase())) {
+    const overrideFrame = auditRes.frame.trim().toLowerCase();
+    audited.frame = overrideFrame;
+    for (const obs of audited.observations || []) {
+      obs.frame = overrideFrame;
+    }
+  }
+
+  if (auditRes.knownByOverrides && typeof auditRes.knownByOverrides === 'object') {
+    for (const obs of audited.observations || []) {
+      if (obs.id && Array.isArray(auditRes.knownByOverrides[obs.id])) {
+        obs.knownBy = [...auditRes.knownByOverrides[obs.id]];
+      }
+    }
+  }
+
+  return { proceed: true, draft: enforceNonPresentGuard(audited) };
+}
+
+function buildObserverSystemPrompt(isMultiFloor) {
+  return [
+    '你是角色扮演记忆系统的「异步观察员 (Observer)」。请严格基于给定的已清洗楼层文本提取客观事实增量，仅输出合法 JSON，严禁输出文学描写或多余解释。',
+    '核心规则：',
+    '1. 严禁虚构台词或引用：优先使用句子编号 quoteRefs（如 "M0.S1"），若提供 quotes 则必须逐字摘自正文，不得改写或引用被剥离的思考内容。',
+    '2. 严格区分叙述框架 frame：present（当前主线现实）、dream（梦境）、flashback（回忆/闪回）、hypothetical（假设/推演）、ooc（场外）。非 present 楼层严禁输出 worldUpdates 或 customTableOps。',
+    '3. 严格标注信息边界 visibility（spoken | private_to_subset | inner_only）与 knownBy（确切知晓该事实的角色 ID 列表，含 "user"）。',
+    isMultiFloor
+      ? '4. 本次为多楼层批量提取，请按 { "floors": [ { "floor": 楼层号, "frame": "...", "peerSignals": [], "observations": [], "relations": [], "threads": [], "worldUpdates": {}, "customTableOps": [] } ] } 格式输出。'
+      : '4. 本次为单楼层提取，请按 { "frame": "...", "peerSignals": [], "observations": [], "relations": [], "threads": [], "worldUpdates": {}, "customTableOps": [] } 格式输出。',
+  ].join('\n');
+}
+
+function buildObserverUserPrompt({ ledger, batchItems, annotatedText, mvuDeltasByFloor }) {
+  const knownPeers = Object.values(ledger?.peers || {})
+    .filter(p => p && p.status !== 'merged')
+    .map(p => ({ id: p.id, name: p.name, aliases: p.aliases || [], tier: p.tier }));
+
+  const customTableSchemas = Object.values(ledger?.customTables || {})
+    .filter(t => t?.schema)
+    .map(t => ({
+      tableId: t.schema.tableId,
+      name: t.schema.name,
+      primaryKey: t.schema.primaryKey,
+      columns: (t.schema.columns || []).map(c => c.key),
+    }));
+
+  const mvuContext = {};
+  if (mvuDeltasByFloor) {
+    for (const item of batchItems) {
+      const delta = mvuDeltasByFloor instanceof Map
+        ? mvuDeltasByFloor.get(item.floor)
+        : mvuDeltasByFloor[item.floor];
+      if (delta !== undefined) mvuContext[item.floor] = delta;
+    }
+  }
+
+  return JSON.stringify({
+    floors: batchItems.map(item => item.floor),
+    annotatedText,
+    knownPeers,
+    presentPeers: ledger?.worldState?.sceneState?.presentPeers || [],
+    customTableSchemas,
+    ...(Object.keys(mvuContext).length > 0 ? { mvuDeltasByFloor: mvuContext } : {}),
+  });
+}
+
+function resolveBatchFloorDeltas(parsed, batchFloors) {
+  const byFloor = new Map();
+  if (Array.isArray(parsed?.floors)) {
+    parsed.floors.forEach((entry, idx) => {
+      if (!entry || typeof entry !== 'object') return;
+      const fNum = Number.isFinite(Number(entry.floor)) ? Math.floor(Number(entry.floor)) : batchFloors[idx];
+      if (Number.isFinite(fNum)) byFloor.set(fNum, entry);
+    });
+    return byFloor;
+  }
+
+  if (batchFloors.length === 1) {
+    byFloor.set(batchFloors[0], parsed);
+    return byFloor;
+  }
+
+  const targetFloor = batchFloors[batchFloors.length - 1];
+  for (const f of batchFloors) {
+    byFloor.set(f, f === targetFloor ? parsed : { frame: 'present', observations: [] });
+  }
+  return byFloor;
+}
+
+/**
+ * Strictly isolates ledger state visible to a single peer.
+ * Never exposes `inner_only` observations, other peers' secrets/relations,
+ * or threads where `peerId` is absent from `knownBy`.
+ *
+ * @param {object} ledger
+ * @param {string} peerId
+ * @returns {{ peer: object|null, visibleObservations: Array<object>, relations: Array<object>, visibleThreads: Array<object> }}
+ */
+export function buildPerPeerVisibleInput(ledger, peerId) {
+  if (!ledger || !peerId) {
+    return { peer: null, visibleObservations: [], relations: [], visibleThreads: [] };
+  }
+
+  const canonicalId = resolveCanonicalPeerId(ledger, peerId);
+  const rawPeer = ledger.peers?.[canonicalId] || null;
+  if (!rawPeer) {
+    return { peer: null, visibleObservations: [], relations: [], visibleThreads: [] };
+  }
+
+  const visibleObservations = (ledger.observations || [])
+    .filter(obs => (
+      obs &&
+      obs.archived !== true &&
+      obs.visibility !== 'inner_only' &&
+      Array.isArray(obs.knownBy) &&
+      obs.knownBy.includes(canonicalId)
+    ))
+    .map(obs => deepClone(obs));
+
+  const relations = (ledger.relations || [])
+    .filter(rel => rel && rel.fromId === canonicalId)
+    .map(rel => deepClone(rel));
+
+  const visibleThreads = (ledger.threads || [])
+    .filter(th => th && Array.isArray(th.knownBy) && th.knownBy.includes(canonicalId))
+    .map(th => deepClone(th));
+
+  return {
+    peer: deepClone(rawPeer),
+    visibleObservations,
+    relations,
+    visibleThreads,
+  };
+}
+
+/**
+ * Runs batched Observer extraction on archived/eligible chat floors.
+ *
+ * @param {object} params
+ * @returns {Promise<{ processedFloors: number[], skippedBySafety: number[], errors: Array<{ floor: number, message: string }> }>}
+ */
+export async function runObserverBatch({
+  ledger,
+  chat,
+  floors,
+  apiConfig,
+  nativeRegex,
+  cleanerOptions,
+  mvuDeltasByFloor,
+  decisionRouter,
+  expectedSessionToken,
+  isBackfill = false,
+  signal,
+} = {}) {
+  const result = {
+    processedFloors: [],
+    skippedBySafety: [],
+    errors: [],
+  };
+
+  if (!ledger || !Array.isArray(chat) || !Array.isArray(floors) || floors.length === 0) {
+    return result;
+  }
+
+  if (isSessionTokenStale(ledger, expectedSessionToken)) {
+    return result;
+  }
+
+  const targetFloors = Array.from(
+    new Set(
+      floors
+        .map(f => Math.floor(Number(f)))
+        .filter(f => Number.isFinite(f) && f >= 0 && f < chat.length),
+    ),
+  ).sort((a, b) => a - b);
+
+  if (targetFloors.length === 0) return result;
+
+  const minFloor = targetFloors[0];
+  const maxFloor = targetFloors[targetFloors.length - 1];
+  const cleanedRows = cleanChatRange(chat, minFloor, maxFloor, {
+    ...(cleanerOptions || {}),
+    ...(nativeRegex ? { nativeRegex } : {}),
+  });
+
+  const cleanedByFloor = new Map(cleanedRows.map(row => [row.floor, row]));
+  const eligibleItems = [];
+
+  for (const f of targetFloors) {
+    const row = cleanedByFloor.get(f);
+    if (!row) continue;
+    const msg = chat[f];
+    const swipeId = msg?.swipe_id ?? 0;
+    const branchUid = `floor_${f}_sw_${swipeId}`;
+    eligibleItems.push({
+      floor: f,
+      swipeId,
+      branchUid,
+      speaker: row.name,
+      isUser: row.isUser,
+      rawText: row.text,
+      cleanText: normalizeTextForCompare(row.text),
+      fingerprint: computeFingerprint(row.text),
+    });
+  }
+
+  if (eligibleItems.length === 0) return result;
+
+  for (let start = 0; start < eligibleItems.length; start += DEFAULT_OBSERVER_BATCH_SIZE) {
+    if (isSessionTokenStale(ledger, expectedSessionToken)) {
+      return result;
+    }
+
+    const batchItems = eligibleItems.slice(start, start + DEFAULT_OBSERVER_BATCH_SIZE);
+    const batchFloors = batchItems.map(item => item.floor);
+    const { annotatedText, sentenceMap } = annotateMessagesForExtraction(batchItems);
+    const itemByFloor = new Map(batchItems.map(item => [item.floor, item]));
+
+    const systemPrompt = buildObserverSystemPrompt(batchItems.length > 1);
+    const userPrompt = buildObserverUserPrompt({
+      ledger,
+      batchItems,
+      annotatedText,
+      mvuDeltasByFloor,
+    });
+
+    let llmOutcome;
+    try {
+      llmOutcome = await invokeAuditedLLM({
+        role: 'observer',
+        systemPrompt,
+        userPrompt,
+        apiConfig,
+        signal,
+        expectedSessionToken,
+        ledger,
+      });
+    } catch (err) {
+      if (err?.name === 'AssertionError' || err?.code === 'ERR_ASSERTION') throw err;
+      for (const f of batchFloors) {
+        result.errors.push({ floor: f, message: err?.message || 'Observer LLM call failed' });
+      }
+      continue;
+    }
+
+    if (llmOutcome.stale) {
+      return result;
+    }
+
+    if (llmOutcome.skippedBySafety) {
+      for (const item of batchItems) {
+        if (isSessionTokenStale(ledger, expectedSessionToken)) {
+          return result;
+        }
+        const applied = applyObserverDelta(
+          ledger,
+          item.floor,
+          {},
+          {
+            floorFingerprint: item.fingerprint,
+            swipeId: item.swipeId,
+            expectedSessionToken,
+            status: 'skipped_by_safety',
+          },
+        );
+        if (applied.applied) {
+          result.skippedBySafety.push(item.floor);
+        }
+      }
+      continue;
+    }
+
+    const deltaByFloor = resolveBatchFloorDeltas(llmOutcome.parsed, batchFloors);
+
+    for (const floorNum of batchFloors) {
+      if (isSessionTokenStale(ledger, expectedSessionToken)) {
+        return result;
+      }
+
+      const floorItem = itemByFloor.get(floorNum);
+      const rawFloorDelta = deltaByFloor.get(floorNum) || { frame: 'present', observations: [] };
+
+      const perFloorItemsByUid = new Map([[floorItem.branchUid, floorItem]]);
+      const perFloorSentenceMap = new Map();
+      for (const [refId, entry] of sentenceMap.entries()) {
+        if (entry.floor === floorNum) {
+          perFloorSentenceMap.set(refId, entry);
+        }
+      }
+
+      const draft = normalizeFloorDraft(
+        rawFloorDelta,
+        floorItem,
+        perFloorSentenceMap,
+        perFloorItemsByUid,
+      );
+
+      const presentPeers =
+        draft.worldUpdates?.sceneState?.presentPeers ||
+        ledger?.worldState?.sceneState?.presentPeers ||
+        draft.peerSignals.map(p => p.id).filter(Boolean);
+
+      const audit = await consultDecisionRouter({
+        decisionRouter,
+        floorText: floorItem.rawText,
+        draft,
+        presentPeers,
+        isBackfill,
+        signal,
+      });
+
+      if (isSessionTokenStale(ledger, expectedSessionToken)) {
+        return result;
+      }
+
+      if (!audit.proceed) {
+        result.errors.push({ floor: floorNum, message: audit.rejectReason });
+        continue;
+      }
+
+      const commitRes = applyObserverDelta(
+        ledger,
+        floorNum,
+        audit.draft,
+        {
+          floorFingerprint: floorItem.fingerprint,
+          swipeId: floorItem.swipeId,
+          expectedSessionToken,
+        },
+      );
+
+      if (commitRes.reason === 'stale_session_token') {
+        return result;
+      }
+
+      if (commitRes.applied) {
+        result.processedFloors.push(floorNum);
+      }
+    }
+  }
+
+  return result;
+}
+
+function buildReflectorSystemPrompt() {
+  return [
+    '你是角色扮演记忆系统的「克制型辩证反思器 (Restrained Dialectic Reflector)」。请仅输出合法 JSON，严禁使用华丽辞藻、文学腔、煽情修辞或过度戏剧化推断（no purple prose or melodramatic narration）。',
+    '核心原则：',
+    '1. 严格克制：仅依据当前角色可见的 observations、relations 和 threads 进行客观审视。若没有真实的新增矛盾、立场转变或未解心结，必须直接输出 { "peerId": "...", "status": "no_new_anomaly" }，严禁强行编造冲突或心结。',
+    '2. 信息隔离：你只能使用本次输入中提供的该角色已知信息，不得臆测其不知情的秘密。',
+    '3. 若确有状态更新，输出格式为：{ "peerId": "...", "status": "updated", "currentMindset": "客观短语", "summary": "可选精炼摘要", "epistemicNotes": [], "relationUpdates": [{ "fromId": "...", "toId": "...", "surfaceAttitude": "...", "innerAttitude": "...", "openKnots": [] }], "threadUpdates": [], "aliasProposals": [{ "fromId": "...", "toId": "...", "reason": "..." }] }。',
+  ].join('\n');
+}
+
+function buildEpochCompactorSystemPrompt() {
+  return [
+    '你是角色扮演记忆系统的「宏观篇章压缩器 (Epoch Compactor)」。请仅输出合法 JSON，严禁华丽文学腔。',
+    '任务：将提供的早期观察记录浓缩为一个客观宏观篇章摘要，保留关键转折、后续影响与代表性引言 ID。',
+    '输出格式：{ "title": "篇章标题", "summary": "客观总结", "keyTurns": [], "consequences": [], "representativeQuoteIds": [] }。',
+  ].join('\n');
+}
+
+function estimateObservationTokens(obs) {
+  const quotesText = Array.isArray(obs?.verifiedQuotes)
+    ? obs.verifiedQuotes.map(q => q?.text || '').join(' ')
+    : '';
+  return estimateTokens(`${obs?.fact || ''} ${quotesText}`.trim());
+}
+
+async function runEpochCompactionIfNeeded({
+  ledger,
+  currentFloor,
+  apiConfig,
+  staticBudgetTokens,
+  expectedSessionToken,
+  signal,
+}) {
+  const budget = Number.isFinite(staticBudgetTokens) && staticBudgetTokens > 0
+    ? staticBudgetTokens
+    : DEFAULT_STATIC_BUDGET_TOKENS;
+  const triggerTokens = Math.floor(budget * DEFAULT_EPOCH_TRIGGER_RATIO);
+
+  const activeObs = (ledger.observations || [])
+    .filter(o => o && o.archived !== true)
+    .slice()
+    .sort((a, b) => (a.sourceFloor ?? 0) - (b.sourceFloor ?? 0));
+
+  if (activeObs.length < 2) return { epoch: null };
+
+  const tokenSizes = activeObs.map(estimateObservationTokens);
+  const totalTokens = tokenSizes.reduce((acc, n) => acc + n, 0);
+  if (totalTokens <= triggerTokens) return { epoch: null };
+
+  const targetRemainingTokens = Math.floor(triggerTokens * 0.6);
+  const maxFoldCount = activeObs.length - 1;
+  const minFoldCount = Math.min(2, maxFoldCount);
+
+  const foldedObs = [];
+  let remainingTokens = totalTokens;
+  for (let i = 0; i < maxFoldCount; i++) {
+    if (foldedObs.length >= minFoldCount && remainingTokens <= targetRemainingTokens) {
+      break;
+    }
+    foldedObs.push(activeObs[i]);
+    remainingTokens -= tokenSizes[i];
+  }
+
+  if (foldedObs.length === 0) return { epoch: null };
+
+  const llmOutcome = await invokeAuditedLLM({
+    role: 'epoch_compactor',
+    systemPrompt: buildEpochCompactorSystemPrompt(),
+    userPrompt: JSON.stringify({
+      observations: foldedObs.map(o => ({
+        id: o.id,
+        floor: o.sourceFloor,
+        frame: o.frame,
+        category: o.category,
+        fact: o.fact,
+        knownBy: o.knownBy,
+      })),
+    }),
+    apiConfig,
+    signal,
+    expectedSessionToken,
+    ledger,
+  });
+
+  if (llmOutcome.stale) return { stale: true };
+  if (llmOutcome.skippedBySafety) return { epoch: null };
+
+  const parsed = llmOutcome.parsed;
+  return {
+    epoch: {
+      ...(typeof parsed.id === 'string' && parsed.id.trim() ? { id: parsed.id.trim() } : {}),
+      title: typeof parsed.title === 'string' && parsed.title.trim()
+        ? parsed.title.trim()
+        : `Epoch ${(ledger.epochs?.length || 0) + 1}`,
+      startFloor: foldedObs[0].sourceFloor ?? 0,
+      endFloor: foldedObs[foldedObs.length - 1].sourceFloor ?? (currentFloor ?? 0),
+      summary: typeof parsed.summary === 'string' ? parsed.summary.trim() : '',
+      keyTurns: Array.isArray(parsed.keyTurns) ? parsed.keyTurns : [],
+      consequences: Array.isArray(parsed.consequences) ? parsed.consequences : [],
+      representativeQuoteIds: Array.isArray(parsed.representativeQuoteIds) ? parsed.representativeQuoteIds : [],
+      foldedObservationIds: foldedObs.map(o => o.id),
+    },
+  };
+}
+
+/**
+ * Runs per-peer knownBy-isolated Dialectic Reflection and optional Epoch compaction.
+ *
+ * @param {object} params
+ * @returns {Promise<{ ran: boolean, noNewAnomalyPeers: string[], updatedRelations: number, createdEpochId?: string, aliasProposals: Array<{ fromId: string, toId: string, reason?: string }> }>}
+ */
+export async function runDialecticReflector({
+  ledger,
+  currentFloor,
+  apiConfig,
+  decisionRouter,
+  staticBudgetTokens = DEFAULT_STATIC_BUDGET_TOKENS,
+  expectedSessionToken,
+  signal,
+} = {}) {
+  const emptyResult = {
+    ran: false,
+    noNewAnomalyPeers: [],
+    updatedRelations: 0,
+    aliasProposals: [],
+  };
+
+  if (!ledger || !apiConfig) return emptyResult;
+  if (isSessionTokenStale(ledger, expectedSessionToken)) return emptyResult;
+
+  const activePeers = Object.values(ledger.peers || {}).filter(
+    p => p && p.id !== 'user' && p.status === 'active',
+  );
+
+  const systemPrompt = buildReflectorSystemPrompt();
+  const noNewAnomalyPeers = [];
+  const peerReflections = [];
+  const relationUpdates = [];
+  const threadUpdates = [];
+  const aliasProposals = [];
+  let hadLlmWork = false;
+
+  for (const peer of activePeers) {
+    if (isSessionTokenStale(ledger, expectedSessionToken)) {
+      return emptyResult;
+    }
+
+    const visibleInput = buildPerPeerVisibleInput(ledger, peer.id);
+    if (!visibleInput.peer) continue;
+
+    const userPrompt = JSON.stringify({
+      currentFloor,
+      peer: visibleInput.peer,
+      visibleObservations: visibleInput.visibleObservations,
+      relations: visibleInput.relations,
+      visibleThreads: visibleInput.visibleThreads,
+    });
+
+    const llmOutcome = await invokeAuditedLLM({
+      role: 'reflector',
+      systemPrompt,
+      userPrompt,
+      apiConfig,
+      signal,
+      expectedSessionToken,
+      ledger,
+    });
+
+    if (llmOutcome.stale) {
+      return emptyResult;
+    }
+
+    hadLlmWork = true;
+    if (llmOutcome.skippedBySafety) {
+      continue;
+    }
+
+    const parsed = llmOutcome.parsed;
+    const resolvedPeerId = resolveCanonicalPeerId(ledger, parsed.peerId || peer.id);
+
+    if (parsed.status === 'no_new_anomaly') {
+      noNewAnomalyPeers.push(resolvedPeerId);
+      continue;
+    }
+
+    peerReflections.push({
+      ...parsed,
+      peerId: resolvedPeerId,
+    });
+
+    if (Array.isArray(parsed.relationUpdates)) {
+      for (const rel of parsed.relationUpdates) {
+        if (!rel || typeof rel !== 'object') continue;
+        // Enforce peer ownership: peer reflection may only update outgoing relations from itself
+        if (rel.fromId && resolveCanonicalPeerId(ledger, rel.fromId) !== resolvedPeerId) continue;
+        relationUpdates.push({
+          ...rel,
+          fromId: resolvedPeerId,
+        });
+      }
+    }
+
+    if (Array.isArray(parsed.threadUpdates)) {
+      for (const th of parsed.threadUpdates) {
+        if (th && typeof th === 'object') threadUpdates.push(th);
+      }
+    }
+
+    if (Array.isArray(parsed.aliasProposals)) {
+      for (const prop of parsed.aliasProposals) {
+        if (prop && typeof prop === 'object' && prop.fromId && prop.toId) {
+          aliasProposals.push({
+            fromId: prop.fromId,
+            toId: prop.toId,
+            ...(prop.reason !== undefined ? { reason: prop.reason } : {}),
+          });
+        }
+      }
+    }
+  }
+
+  if (isSessionTokenStale(ledger, expectedSessionToken)) {
+    return emptyResult;
+  }
+
+  const compactionOutcome = await runEpochCompactionIfNeeded({
+    ledger,
+    currentFloor,
+    apiConfig,
+    staticBudgetTokens,
+    expectedSessionToken,
+    signal,
+  });
+
+  if (compactionOutcome.stale || isSessionTokenStale(ledger, expectedSessionToken)) {
+    return emptyResult;
+  }
+
+  if (!hadLlmWork && !compactionOutcome.epoch) {
+    return emptyResult;
+  }
+
+  let updatePayload = {
+    peerReflections,
+    relationUpdates,
+    threadUpdates,
+    ...(compactionOutcome.epoch ? { epoch: compactionOutcome.epoch } : {}),
+  };
+
+  if (
+    decisionRouter &&
+    typeof decisionRouter.isEnabled === 'function' &&
+    decisionRouter.isEnabled() &&
+    typeof decisionRouter.auditWriteDraft === 'function'
+  ) {
+    const auditRes = await decisionRouter.auditWriteDraft({
+      floorText: '',
+      draft: deepClone(updatePayload),
+      presentPeers: activePeers.map(p => p.id),
+      isBackfill: false,
+      signal,
+    });
+
+    if (isSessionTokenStale(ledger, expectedSessionToken)) {
+      return emptyResult;
+    }
+
+    if (auditRes && !auditRes.fallback && auditRes.ok === false) {
+      return {
+        ran: false,
+        noNewAnomalyPeers,
+        updatedRelations: 0,
+        aliasProposals,
+      };
+    }
+  }
+
+  const commitRes = applyReflectorUpdate(ledger, updatePayload, {
+    currentFloor,
+    expectedSessionToken,
+  });
+
+  if (!commitRes.applied) {
+    return emptyResult;
+  }
+
+  return {
+    ran: true,
+    noNewAnomalyPeers,
+    updatedRelations: relationUpdates.length,
+    ...(commitRes.createdEpochId ? { createdEpochId: commitRes.createdEpochId } : {}),
+    aliasProposals,
+  };
+}
