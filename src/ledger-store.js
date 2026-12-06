@@ -1050,11 +1050,18 @@ export function applyObserverDelta(ledger, floor, delta = {}, options = {}) {
     if (!explicitId && !cleanName) continue; // Never invent nameless phantom peer_xxx entries
 
     let rawId = explicitId;
-    if (!rawId && cleanName) {
-      const matched = Object.values(ledger.peers || {}).find(
-        p => p && p.status !== 'merged' && (p.name === cleanName || (Array.isArray(p.aliases) && p.aliases.includes(cleanName))),
-      );
-      rawId = matched ? matched.id : generateShortUid('peer');
+    if (cleanName) {
+      const candidateCanonical = rawId ? resolveCanonicalPeerId(ledger, rawId) : '';
+      if (!candidateCanonical || !ledger.peers?.[candidateCanonical]) {
+        const matched = Object.values(ledger.peers || {}).find(
+          p => p && p.status !== 'merged' && (p.name === cleanName || (Array.isArray(p.aliases) && p.aliases.includes(cleanName))),
+        );
+        if (matched) {
+          rawId = matched.id;
+        } else if (!rawId) {
+          rawId = generateShortUid('peer');
+        }
+      }
     }
     const peerId = resolveCanonicalPeerId(ledger, rawId);
     if (!peerId || peerId === 'user') continue;

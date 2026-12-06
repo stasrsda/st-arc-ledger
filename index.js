@@ -2557,7 +2557,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                   <td><strong>${escapeHtml(o.id)}</strong><br/><span class="arc-tag">#${o.sourceFloor ?? 0}楼</span></td>
                   <td>${escapeHtml(OBS_CAT_ZH[o.category] || o.category || '事件')}<br/><span class="arc-tag muted">${escapeHtml(FRAME_ZH[o.frame || 'present'] || o.frame || '主线现实')}</span></td>
                   <td>
-                    <input class="arc-input arc-obs-edit" data-id="${escapeHtml(o.id)}" style="width:100%" value="${escapeHtml(o.fact || '')}"/>
+                    <textarea class="arc-input arc-obs-edit" data-id="${escapeHtml(o.id)}" rows="${Math.min(5, Math.max(2, Math.ceil((o.fact || '').length / 38)))}" style="width:100%;min-height:42px;line-height:1.45;resize:vertical;white-space:pre-wrap;">${escapeHtml(o.fact || '')}</textarea>
                     ${(o.verifiedQuotes || []).map(q => `
                       <div class="arc-quote">
                         ${q.verified !== false ? '<span class="arc-tag ok">✓ 原文核验</span>' : '<span class="arc-tag warn">? 未匹配原文</span>'}

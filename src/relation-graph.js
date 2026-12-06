@@ -284,7 +284,7 @@ export function buildRelationGraphView({
     const isDirect = directNeighborIds.has(n.id);
     const matched = matchesFilter(n);
     const isDormant = n.status === 'dormant' || n.status === 'deceased';
-    const opacity = !matched ? 0.16 : (isCenter ? 1 : (isDirect ? 0.96 : (p.ring === 1 ? 0.88 : 0.48)));
+    const opacity = !matched ? 0.22 : (isCenter ? 1 : (isDirect ? 0.98 : (p.ring === 1 ? 0.92 : 0.78)));
 
     let shapeHtml = '';
     const strokeCol = isCenter ? '#fef08a' : (isDormant ? '#64748b' : 'rgba(255,255,255,0.28)');
@@ -306,13 +306,17 @@ export function buildRelationGraphView({
 
     const displayName = shortLabel(n.name, 6);
     const labelY = n.tier === 'core' || n.id === 'user' ? 4 : (n.tier === 'recurring' ? 33 : 28);
-    const textFill = (n.id === 'user' || n.tier === 'core') ? '#0f172a' : '#f1f5f9';
+    const isInsideNode = n.id === 'user' || n.tier === 'core';
+    const textFill = isInsideNode ? '#1a1410' : '#fbf7ee';
+    const textHalo = isInsideNode
+      ? 'pointer-events:none;'
+      : 'pointer-events:none;paint-order:stroke;stroke:rgba(14,28,23,0.92);stroke-width:3px;stroke-linejoin:round;';
 
     nodeSvgs.push(`
       <g class="arc-graph-node ${isCenter ? 'is-center' : ''}" data-peer-id="${esc(n.id)}" transform="translate(${p.x.toFixed(1)}, ${p.y.toFixed(1)})" opacity="${opacity}" style="cursor:pointer;">
         <title>${esc(`${n.name} (${n.factionLabel} · ${n.tier}/${n.status})${n.summary ? '\n' + n.summary : ''}`)}</title>
         ${shapeHtml}
-        <text x="0" y="${labelY}" text-anchor="middle" fill="${textFill}" font-size="${isCenter ? 12.5 : 11.5}" font-weight="${isCenter ? 700 : 600}" style="pointer-events:none;text-shadow:${(n.id === 'user' || n.tier === 'core') ? 'none' : '0 1px 3px rgba(0,0,0,0.9)'};">${esc(displayName)}</text>
+        <text x="0" y="${labelY}" text-anchor="middle" fill="${textFill}" font-size="${isCenter ? 12.5 : 11.5}" font-weight="${isCenter ? 700 : 600}" style="${textHalo}">${esc(displayName)}</text>
       </g>
     `);
   }

@@ -19,7 +19,7 @@
 /* Floating Mascot Orb */
 #arc-ledger-topbar-badge {
   position: fixed !important;
-  z-index: 19999 !important;
+  z-index: 99980 !important;
   width: 54px !important;
   height: 54px !important;
   border-radius: 50% !important;
@@ -99,7 +99,7 @@
   width: 100vw !important;
   height: 100vh !important;
   box-sizing: border-box !important;
-  z-index: 20000 !important;
+  z-index: 99990 !important;
   background: rgba(29, 22, 16, 0.66);
   backdrop-filter: blur(5px);
   display: flex !important;
