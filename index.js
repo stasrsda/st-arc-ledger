@@ -784,6 +784,59 @@ export function createArcLedgerController({
     return task;
   }
 
+  function sanitizeLoadedLedger(ledger) {
+    if (!ledger || typeof ledger !== 'object') return false;
+    let changed = false;
+    // 1. Purge nameless phantom peer_xxx_xxxx entries cached in IndexedDB from earlier peerId mismatch
+    if (ledger.peers && typeof ledger.peers === 'object') {
+      for (const [id, peer] of Object.entries(ledger.peers)) {
+        if (
+          peer &&
+          peer.name === id &&
+          /^peer_[a-z0-9]+_[a-z0-9]+$/i.test(id) &&
+          !peer.summary &&
+          !peer.currentMindset &&
+          (!Array.isArray(peer.aliases) || peer.aliases.length === 0)
+        ) {
+          delete ledger.peers[id];
+          changed = true;
+        }
+      }
+    }
+    // 2. Normalize legacy thread statuses (e.g. 'active' -> 'open')
+    for (const t of ledger.threads || []) {
+      if (!t || typeof t !== 'object') continue;
+      if (t.status === 'active' || t.status === 'pending' || t.status === 'ongoing') {
+        t.status = 'open';
+        changed = true;
+      }
+    }
+    // 3. Normalize plain-string openKnots on relations
+    for (const r of ledger.relations || []) {
+      if (!r || !Array.isArray(r.openKnots)) continue;
+      for (let i = 0; i < r.openKnots.length; i++) {
+        const k = r.openKnots[i];
+        if (typeof k === 'string') {
+          const desc = k.trim();
+          r.openKnots[i] = {
+            id: generateShortUid('knot'),
+            desc,
+            intensity: 'medium',
+            sinceFloor: r.sourceFloor ?? 0,
+            status: 'open',
+            userLocked: false,
+          };
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      ledger.staticPrefixSnapshot = null;
+      ledger.updatedAt = Date.now();
+    }
+    return changed;
+  }
+
   async function onChatChanged() {
     const mySeq = ++chatChangeSeq;
     // Review Focus #2: immediately rotate previous ledger's sessionToken & abort all in-flight writes/recalls
@@ -853,6 +906,9 @@ export function createArcLedgerController({
     // Always issue a fresh sessionToken upon entering a chat
     loadedLedger.sessionToken = generateShortUid('sess');
     activeLedger = loadedLedger;
+    if (sanitizeLoadedLedger(activeLedger)) {
+      await persistLedger(activeLedger, { immediate: true });
+    }
     runtimeStatus.hasDeleteUndo = Boolean(activeLedger.undoBuffer?.snapshot);
     await refreshMvuMirror(ctx, activeLedger);
 
