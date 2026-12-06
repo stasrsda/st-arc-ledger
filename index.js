@@ -3940,7 +3940,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
     }
     if (ev.MESSAGE_RECEIVED) {
-      ctx.eventSource.on(ev.MESSAGE_RECEIVED, () => {
+      ctx.eventSource.on(ev.MESSAGE_RECEIVED, (_msgId, type) => {
+        if (type === 'first_message' || type === 'quiet' || type === 'impersonate') return;
         void controller.onMessageReceived();
       });
     }
