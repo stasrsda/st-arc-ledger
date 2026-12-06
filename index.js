@@ -1896,7 +1896,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         hybrid_subagent: '模式 2：宽前缀 + 查档子代理',
         native_main_tools: '模式 3：主模型原生工具',
       };
-      const displayPeerName = pid => (pid === 'user' ? '主角' : (ledger.peers?.[pid]?.name || pid));
+      const userDisplayName = String(ctx?.name1 || '').trim() || '主角';
+      const displayPeerName = pid => (pid === 'user' ? userDisplayName : (ledger.peers?.[pid]?.name || pid));
       const openThreads = (ledger.threads || []).filter(t => {
         const st = normThreadStatus(t.status);
         return st === 'open' || st === 'armed';
@@ -2272,7 +2273,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         const dormantPeers = peersArr.filter(p => p.status === 'dormant');
         const deceasedPeers = peersArr.filter(p => p.status === 'deceased');
         const peerNameOf = pid => {
-          if (pid === 'user') return '主角';
+          if (pid === 'user') return userDisplayName;
           return ledger.peers?.[pid]?.name || pid;
         };
         const renderPeerCard = p => `
@@ -2306,7 +2307,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               <input class="arc-input" id="arc-graph-search" style="flex:1;min-width:180px;" placeholder="输入人名、别名、阵营、身份搜索..." value="${escapeHtml(graphSearchQuery)}"/>
               <label style="display:flex;align-items:center;gap:4px;font-size:12px;white-space:nowrap;"><input type="checkbox" id="arc-graph-hide-transient" ${graphHideTransient ? 'checked' : ''}/> 仅看核心与常驻</label>
               <button class="arc-btn primary" id="arc-graph-infer-rels">✨ AI 补全关系连线</button>
-              <button class="arc-btn" id="arc-graph-center-user">🎯 回到主角</button>
+              <button class="arc-btn" id="arc-graph-center-user">🎯 回到${escapeHtml(userDisplayName)}</button>
               <button class="arc-btn" id="arc-graph-reset-zoom">🔄 重置缩放</button>
             ` : ''}
           </div>
@@ -2316,6 +2317,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           const graph = buildRelationGraphView({
             ledger,
             selectedPeerId: graphSelectedPeerId,
+            userName: userDisplayName,
             searchQuery: graphSearchQuery,
             activeFactionFilter: graphFactionFilter,
             hideTransientAndDormant: graphHideTransient,
@@ -2373,7 +2375,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                 <span>👤 当前聚焦：${escapeHtml(peerNameOf(graphSelectedPeerId))}</span>
                 <button class="arc-btn primary" id="arc-graph-add-rel">＋ 新增从 TA 出发的有向关系</button>
               </div>
-              ${focusPeer ? renderPeerCard(focusPeer) : '<div class="arc-muted" style="margin-bottom:8px;">当前聚焦为主角 (user)，点击图中任意人物节点可切换中心并查看/编辑其心智档案与双向态度。</div>'}
+              ${focusPeer ? renderPeerCard(focusPeer) : `<div class="arc-muted" style="margin-bottom:8px;">当前聚焦为 ${escapeHtml(userDisplayName)}（user），点击图中任意人物节点可切换中心并查看/编辑其心智档案与双向态度。</div>`}
               <div class="arc-grid-2" style="margin-top:10px;">
                 <div>
                   <div style="font-weight:600;margin-bottom:6px;font-size:12.5px;">➡️ ${escapeHtml(peerNameOf(graphSelectedPeerId))} 对他人的态度（出边 · ${outRels.length}）</div>
@@ -2458,7 +2460,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         }
       } else if (activeTab === 'threads') {
         const statuses = ['open', 'armed', 'dormant', 'resolved', 'dropped'];
-        const peerNameOf = pid => (pid === 'user' ? '主角' : (ledger.peers?.[pid]?.name || pid));
+        const peerNameOf = pid => (pid === 'user' ? userDisplayName : (ledger.peers?.[pid]?.name || pid));
         const activeKnots = [];
         for (const r of ledger.relations || []) {
           for (const k of r.openKnots || []) {

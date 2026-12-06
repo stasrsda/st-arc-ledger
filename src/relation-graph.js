@@ -48,6 +48,7 @@ function shortLabel(str, maxChars = 7) {
 export function buildRelationGraphView({
   ledger,
   selectedPeerId = 'user',
+  userName = '主角',
   searchQuery = '',
   activeFactionFilter = 'ALL',
   hideTransientAndDormant = false,
@@ -62,21 +63,22 @@ export function buildRelationGraphView({
     if (f?.id) factionNameMap.set(f.id, f.name || f.id);
   }
 
+  const resolvedUserName = String(userName || '').trim() || '主角';
   // Build node list: always include virtual 'user' node + all non-merged peers
   const nodeMap = new Map();
   nodeMap.set('user', {
     id: 'user',
-    name: '主角',
+    name: resolvedUserName,
     tier: 'user',
     status: 'active',
     factionKey: '__user__',
-    factionLabel: '主角',
+    factionLabel: resolvedUserName,
     color: USER_COLOR,
     aliases: [],
     summary: '',
   });
 
-  const factionColorMap = new Map([['__user__', { key: '__user__', label: '主角', color: USER_COLOR }]]);
+  const factionColorMap = new Map([['__user__', { key: '__user__', label: resolvedUserName, color: USER_COLOR }]]);
   let paletteCursor = 0;
   const assignGroup = (key, label) => {
     if (!factionColorMap.has(key)) {
