@@ -1297,6 +1297,7 @@ export function createArcLedgerController({
       return await fetchAvailableModels({
         baseUrl: cfg?.baseUrl,
         apiKey: cfg?.apiKey,
+        provider: cfg?.provider,
         fetchImpl,
       });
     } catch (err) {
@@ -1477,7 +1478,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     let schemaWizardStatus = '';
     let hostCheckOutput = '';
     let fetchedMainModels = [];
+    let fetchedObsModels = [];
+    let fetchedDrModels = [];
+    let fetchedEmbModels = [];
     let mainApiStatusMsg = '';
+    let obsStatusMsg = '';
     let drStatusMsg = '';
     let embStatusMsg = '';
 
@@ -1697,7 +1702,21 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               <div class="arc-grid-3" style="margin-top:8px;">
                 <input class="arc-input" id="arc-obs-url" placeholder="Observer Base URL" value="${escapeHtml(settings.observerApiConfig.baseUrl)}"/>
                 <input class="arc-input" type="password" id="arc-obs-key" placeholder="Observer API Key" value="${escapeHtml(settings.observerApiConfig.apiKey)}"/>
-                <input class="arc-input" id="arc-obs-model" placeholder="Observer Model" value="${escapeHtml(settings.observerApiConfig.model)}"/>
+                <input class="arc-input" id="arc-obs-model" list="arc-obs-model-datalist" placeholder="Observer Model" value="${escapeHtml(settings.observerApiConfig.model)}"/>
+                <datalist id="arc-obs-model-datalist">
+                  ${fetchedObsModels.map(m => `<option value="${escapeHtml(m)}"></option>`).join('')}
+                </datalist>
+              </div>
+              <div class="arc-toolbar" style="margin-top:6px;">
+                <button class="arc-btn" id="arc-fetch-obs-models">📥 拉取 Observer /models</button>
+                <button class="arc-btn" id="arc-test-obs-api">🧪 测试 Observer</button>
+                ${fetchedObsModels.length > 0 ? `
+                  <select class="arc-select" id="arc-fetched-obs-pick">
+                    <option value="">-- 选择 Observer 模型 (${fetchedObsModels.length}) --</option>
+                    ${fetchedObsModels.map(m => `<option value="${escapeHtml(m)}" ${settings.observerApiConfig.model === m ? 'selected' : ''}>${escapeHtml(m)}</option>`).join('')}
+                  </select>
+                ` : ''}
+                <span id="arc-obs-api-msg" class="arc-muted">${escapeHtml(obsStatusMsg)}</span>
               </div>
             ` : ''}
           </div>
@@ -1719,10 +1738,24 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               </div>
               <div class="arc-grid-2">
                 <input class="arc-input" id="arc-dr-url" placeholder="Base URL" value="${escapeHtml(settings.decisionRouterConfig.baseUrl || '')}"/>
-                <input class="arc-input" id="arc-dr-model" placeholder="Model" value="${escapeHtml(settings.decisionRouterConfig.model || '')}"/>
+                <input class="arc-input" id="arc-dr-model" list="arc-dr-model-datalist" placeholder="Model" value="${escapeHtml(settings.decisionRouterConfig.model || '')}"/>
+                <datalist id="arc-dr-model-datalist">
+                  ${fetchedDrModels.map(m => `<option value="${escapeHtml(m)}"></option>`).join('')}
+                </datalist>
                 <input class="arc-input" type="password" id="arc-dr-key" placeholder="API Key" value="${escapeHtml(settings.decisionRouterConfig.apiKey || '')}"/>
-                <button class="arc-btn" id="arc-test-dr">🧪 测试决策槽</button>
+                <div class="arc-toolbar" style="margin:0;">
+                  <button class="arc-btn" id="arc-fetch-dr-models">📥 拉取模型</button>
+                  <button class="arc-btn" id="arc-test-dr">🧪 测试决策槽</button>
+                </div>
               </div>
+              ${fetchedDrModels.length > 0 ? `
+                <div class="arc-toolbar" style="margin-top:6px;">
+                  <select class="arc-select" id="arc-fetched-dr-pick">
+                    <option value="">-- 选择决策模型 (${fetchedDrModels.length}) --</option>
+                    ${fetchedDrModels.map(m => `<option value="${escapeHtml(m)}" ${settings.decisionRouterConfig.model === m ? 'selected' : ''}>${escapeHtml(m)}</option>`).join('')}
+                  </select>
+                </div>
+              ` : ''}
               ${drStatusMsg ? `<div class="arc-muted" style="margin-top:6px;">${escapeHtml(drStatusMsg)}</div>` : ''}
             </div>
 
@@ -1742,10 +1775,24 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               </div>
               <div class="arc-grid-2">
                 <input class="arc-input" id="arc-emb-url" placeholder="Base URL" value="${escapeHtml(settings.embeddingRecallConfig.baseUrl || '')}"/>
-                <input class="arc-input" id="arc-emb-model" placeholder="Embedding Model" value="${escapeHtml(settings.embeddingRecallConfig.model || '')}"/>
+                <input class="arc-input" id="arc-emb-model" list="arc-emb-model-datalist" placeholder="Embedding Model" value="${escapeHtml(settings.embeddingRecallConfig.model || '')}"/>
+                <datalist id="arc-emb-model-datalist">
+                  ${fetchedEmbModels.map(m => `<option value="${escapeHtml(m)}"></option>`).join('')}
+                </datalist>
                 <input class="arc-input" type="password" id="arc-emb-key" placeholder="API Key" value="${escapeHtml(settings.embeddingRecallConfig.apiKey || '')}"/>
-                <button class="arc-btn" id="arc-test-emb">🧪 测试向量槽</button>
+                <div class="arc-toolbar" style="margin:0;">
+                  <button class="arc-btn" id="arc-fetch-emb-models">📥 拉取模型</button>
+                  <button class="arc-btn" id="arc-test-emb">🧪 测试向量槽</button>
+                </div>
               </div>
+              ${fetchedEmbModels.length > 0 ? `
+                <div class="arc-toolbar" style="margin-top:6px;">
+                  <select class="arc-select" id="arc-fetched-emb-pick">
+                    <option value="">-- 选择 Embedding 模型 (${fetchedEmbModels.length}) --</option>
+                    ${fetchedEmbModels.map(m => `<option value="${escapeHtml(m)}" ${settings.embeddingRecallConfig.model === m ? 'selected' : ''}>${escapeHtml(m)}</option>`).join('')}
+                  </select>
+                </div>
+              ` : ''}
               ${embStatusMsg ? `<div class="arc-muted" style="margin-top:6px;">${escapeHtml(embStatusMsg)}</div>` : ''}
             </div>
           </div>
@@ -2257,12 +2304,83 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         mainApiStatusMsg = res.ok ? `✅ 连接正常 (${res.latencyMs}ms)` : `❌ 失败: ${res.error}`;
         if (msg) msg.textContent = mainApiStatusMsg;
       });
+      backdrop.querySelector('#arc-fetch-obs-models')?.addEventListener('click', async () => {
+        saveOverviewForm();
+        obsStatusMsg = '⏳ 正在拉取 Observer /models...';
+        render();
+        try {
+          const models = await controller.fetchSlotModels('observer');
+          fetchedObsModels = Array.isArray(models) ? models : [];
+          obsStatusMsg = fetchedObsModels.length > 0 ? `✅ 拉取成功 (${fetchedObsModels.length} 个模型)` : '⚠️ 返回模型列表为空';
+        } catch (err) {
+          obsStatusMsg = `❌ 拉取失败: ${err.message}`;
+        }
+        render();
+      });
+      backdrop.querySelector('#arc-fetched-obs-pick')?.addEventListener('change', e => {
+        if (!e.target.value) return;
+        const inp = backdrop.querySelector('#arc-obs-model');
+        if (inp) inp.value = e.target.value;
+        saveOverviewForm();
+        obsStatusMsg = `✅ 已选 Observer 模型: ${e.target.value}`;
+        render();
+      });
+      backdrop.querySelector('#arc-test-obs-api')?.addEventListener('click', async () => {
+        saveOverviewForm();
+        obsStatusMsg = '⏳ 正在测试 Observer...';
+        render();
+        const res = await controller.testSlotConnection('observer');
+        obsStatusMsg = res.ok ? `✅ Observer 连接正常 (${res.latencyMs}ms)` : `❌ 失败: ${res.error}`;
+        render();
+      });
+      backdrop.querySelector('#arc-fetch-dr-models')?.addEventListener('click', async () => {
+        saveOverviewForm();
+        drStatusMsg = '⏳ 正在拉取决策模型列表...';
+        render();
+        try {
+          const models = await controller.fetchSlotModels('decision_router');
+          fetchedDrModels = Array.isArray(models) ? models : [];
+          drStatusMsg = fetchedDrModels.length > 0 ? `✅ 拉取成功 (${fetchedDrModels.length} 个模型)` : '⚠️ 返回模型列表为空';
+        } catch (err) {
+          drStatusMsg = `❌ 拉取失败: ${err.message}`;
+        }
+        render();
+      });
+      backdrop.querySelector('#arc-fetched-dr-pick')?.addEventListener('change', e => {
+        if (!e.target.value) return;
+        const inp = backdrop.querySelector('#arc-dr-model');
+        if (inp) inp.value = e.target.value;
+        saveOverviewForm();
+        drStatusMsg = `✅ 已选决策模型: ${e.target.value}`;
+        render();
+      });
       backdrop.querySelector('#arc-test-dr')?.addEventListener('click', async () => {
         saveOverviewForm();
         drStatusMsg = '⏳ 正在测试决策槽...';
         render();
         const res = await controller.testSlotConnection('decision_router');
         drStatusMsg = res.ok ? `✅ 决策槽正常 (${res.latencyMs}ms)` : `❌ 决策槽失败: ${res.error?.message || res.error || '未知错误'}`;
+        render();
+      });
+      backdrop.querySelector('#arc-fetch-emb-models')?.addEventListener('click', async () => {
+        saveOverviewForm();
+        embStatusMsg = '⏳ 正在拉取 Embedding 模型列表...';
+        render();
+        try {
+          const models = await controller.fetchSlotModels('embedding_recall');
+          fetchedEmbModels = Array.isArray(models) ? models : [];
+          embStatusMsg = fetchedEmbModels.length > 0 ? `✅ 拉取成功 (${fetchedEmbModels.length} 个模型)` : '⚠️ 返回模型列表为空';
+        } catch (err) {
+          embStatusMsg = `❌ 拉取失败: ${err.message}`;
+        }
+        render();
+      });
+      backdrop.querySelector('#arc-fetched-emb-pick')?.addEventListener('change', e => {
+        if (!e.target.value) return;
+        const inp = backdrop.querySelector('#arc-emb-model');
+        if (inp) inp.value = e.target.value;
+        saveOverviewForm();
+        embStatusMsg = `✅ 已选 Embedding 模型: ${e.target.value}`;
         render();
       });
       backdrop.querySelector('#arc-test-emb')?.addEventListener('click', async () => {

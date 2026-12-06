@@ -304,24 +304,32 @@ export function detectSafetyRefusal(text) {
 }
 
 /**
- * Fetches sorted unique model IDs from an OpenAI-compatible GET <baseUrl>/models endpoint.
+ * Fetches sorted unique model IDs from an OpenAI-compatible GET <baseUrl>/models
+ * or Google Gemini GET <baseUrl>/models?key=<apiKey> endpoint.
  */
-export async function fetchAvailableModels({ baseUrl, apiKey, fetchImpl, signal } = {}) {
+export async function fetchAvailableModels({ baseUrl, apiKey, provider, fetchImpl, signal } = {}) {
   const cleanedBase = String(baseUrl || '')
     .trim()
     .replace(/\/+$/, '')
-    .replace(/\/chat\/completions$/i, '');
+    .replace(/\/chat\/completions$/i, '')
+    .replace(/\/embeddings$/i, '');
   if (!cleanedBase) {
     throw new Error('未配置 API 地址 (baseUrl)');
   }
-  const endpoint = cleanedBase.endsWith('/models') ? cleanedBase : `${cleanedBase}/models`;
+  const isGemini = provider === 'gemini' || /generativelanguage\.googleapis\.com/i.test(cleanedBase);
+  let endpoint = cleanedBase.endsWith('/models') ? cleanedBase : `${cleanedBase}/models`;
   const fetchFn = fetchImpl || globalThis.fetch;
   if (typeof fetchFn !== 'function') {
     throw new Error('当前运行环境缺少 fetch 实现');
   }
 
   const headers = { Accept: 'application/json' };
-  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  if (isGemini && apiKey) {
+    const sep = endpoint.includes('?') ? '&' : '?';
+    endpoint = `${endpoint}${sep}key=${encodeURIComponent(apiKey)}`;
+  } else if (apiKey) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  }
 
   const res = await fetchFn(endpoint, {
     method: 'GET',
@@ -335,10 +343,17 @@ export async function fetchAvailableModels({ baseUrl, apiKey, fetchImpl, signal 
   }
 
   const payload = await res.json();
-  const list = Array.isArray(payload?.data) ? payload.data : (Array.isArray(payload) ? payload : []);
+  const list = Array.isArray(payload?.data)
+    ? payload.data
+    : (Array.isArray(payload?.models)
+      ? payload.models
+      : (Array.isArray(payload) ? payload : []));
   const ids = new Set();
   for (const item of list) {
-    const id = typeof item === 'string' ? item.trim() : (typeof item?.id === 'string' ? item.id.trim() : '');
+    let id = '';
+    if (typeof item === 'string') id = item.trim();
+    else if (typeof item?.id === 'string') id = item.id.trim();
+    else if (typeof item?.name === 'string') id = item.name.trim().replace(/^models\//, '');
     if (id) ids.add(id);
   }
   return Array.from(ids).sort();
