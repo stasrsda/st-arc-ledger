@@ -2115,11 +2115,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         return st === 'open' || st === 'armed';
       }).length;
 
+      const emblemUrl = new URL('./assets/theme-mascot-avatar.jpg', import.meta.url).href;
       backdrop.innerHTML = `
         <div class="arc-modal-window">
           <div class="arc-modal-header">
             <div class="arc-modal-title">
-              <span>📖 弧光账本 · ArcLedger v2.0</span>
+              <img class="arc-header-emblem" src="${escapeHtml(emblemUrl)}" alt="弧光账本"/>
+              <span>弧光账本 · ArcLedger v2.0</span>
               <span class="arc-tag ok">水位 #${ledger.lastArchivedFloor}</span>
               <span class="arc-tag">观察 ${ledger.observations.length}</span>
               <span class="arc-tag">人物 ${peersArr.length}</span>
@@ -2606,8 +2608,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                     </div>
                   </details>
                 ` : ''}
-                ${openKnots.length > 0 ? `<div class="arc-muted" style="color:#fecaca;margin-top:4px;">🔥 未解心结: ${openKnots.map(k => escapeHtml(typeof k === 'string' ? k : (k?.desc || ''))).filter(Boolean).join('；')}</div>` : ''}
-                ${secrets.length > 0 ? `<div class="arc-muted" style="color:#ddd6fe;margin-top:4px;">🤫 隐瞒秘密: ${secrets.map(s => escapeHtml(typeof s === 'string' ? s : s.desc || '')).join('；')}</div>` : ''}
+                ${openKnots.length > 0 ? `<div class="arc-muted" style="color:#9e2a2b;margin-top:4px;font-weight:500;">🔥 未解心结: ${openKnots.map(k => escapeHtml(typeof k === 'string' ? k : (k?.desc || ''))).filter(Boolean).join('；')}</div>` : ''}
+                ${secrets.length > 0 ? `<div class="arc-muted" style="color:#5c3c8c;margin-top:4px;font-weight:500;">🤫 隐瞒秘密: ${secrets.map(s => escapeHtml(typeof s === 'string' ? s : s.desc || '')).join('；')}</div>` : ''}
               </div>
             `;
           };
@@ -2829,7 +2831,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             </div>
             ${schemaWizardStatus ? `<div class="arc-muted" style="margin-bottom:6px;">${escapeHtml(schemaWizardStatus)}</div>` : ''}
             ${schemaProposalDraft ? `
-              <div class="arc-card" style="background:#162033;">
+              <div class="arc-card" style="background:rgba(235, 244, 239, 0.88);">
                 <div style="font-weight:600;margin-bottom:6px;">2️⃣ 提案预览（确认后写入账本）：</div>
                 <pre class="arc-pre">${escapeHtml(JSON.stringify(schemaProposalDraft, null, 2))}</pre>
                 <div class="arc-toolbar" style="margin-top:8px;">
