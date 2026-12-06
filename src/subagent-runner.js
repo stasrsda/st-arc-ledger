@@ -18,7 +18,7 @@ import { callSecondaryLLM, parseRobustJson } from './llm-agents.js';
 import { normalizeTextForCompare } from './message-key.js';
 
 const DEFAULT_MAX_TURNS = 3;
-const DEFAULT_TIMEOUT_MS = 25000;
+const DEFAULT_TIMEOUT_MS = 90000;
 const MAX_VERIFIED_ITEMS = 5;
 const TERSE_REPLY_MAX_CHARS = 12;
 const TOOLS_UNSUPPORTED_RE = /tools|function_call|unsupported|tool_choice|\b400\b/i;

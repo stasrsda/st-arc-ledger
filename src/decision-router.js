@@ -22,7 +22,7 @@ export const DEFAULT_DECISION_ROUTER_CONFIG = Object.freeze({
   apiKey: '',
   model: 'gemini-decision-1',
   strictHaltOnError: false,
-  timeoutMs: 8000,
+  timeoutMs: 30000,
 });
 
 const DEFAULT_BACKOFF_BASE_MS = 400;
@@ -123,7 +123,7 @@ export async function executeSlotJsonRequest({
   endpoint,
   headers,
   body,
-  timeoutMs = 8000,
+  timeoutMs = 30000,
   isBackfill = false,
   backoffBaseMs = DEFAULT_BACKOFF_BASE_MS,
   fetchImpl,

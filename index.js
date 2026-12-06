@@ -84,7 +84,7 @@ function createDefaultSettingsV2() {
       apiKey: '',
       model: 'gpt-4o-mini',
       profileId: '',
-      timeoutMs: 25000,
+      timeoutMs: 90000,
     },
     observerApiConfig: {
       useSameAsMain: true,
@@ -93,7 +93,7 @@ function createDefaultSettingsV2() {
       apiKey: '',
       model: 'gpt-4o-mini',
       profileId: '',
-      timeoutMs: 30000,
+      timeoutMs: 90000,
     },
     decisionRouterConfig: {
       ...DEFAULT_DECISION_ROUTER_CONFIG,

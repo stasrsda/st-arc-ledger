@@ -456,7 +456,7 @@ export async function callSecondaryLLM({
   returnRawChoice = false,
 }) {
   const maxRetries = apiConfig.maxRetries ?? 2;
-  const timeoutMs = apiConfig.timeoutMs ?? 25000;
+  const timeoutMs = apiConfig.timeoutMs ?? 90000;
   const backoffBaseMs = apiConfig.backoffBaseMs ?? 400;
   let lastError = null;
 
