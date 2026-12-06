@@ -91,6 +91,7 @@ function createDefaultSettingsV2() {
     autoArchiveEnabled: true,
     archiveEveryNFloors: 1,
     skipLatestFloor: true,
+    autoRefreshStaticPrefix: true,
     requestTimeoutSec: 600,
     useNativeRegex: true,
     customRegexPatterns: [],
@@ -223,6 +224,7 @@ export function createArcLedgerController({
 
   let currentRecallController = null;
   const inFlightWriteControllers = new Set();
+  let autoRefreshTimer = null;
   let backfillPaused = false;
   let backfillRunning = false;
   let backfillProgress = { processed: 0, total: 0 };
@@ -408,6 +410,10 @@ export function createArcLedgerController({
   }
 
   function abortAllInFlightOperations() {
+    if (autoRefreshTimer) {
+      clearTimeout(autoRefreshTimer);
+      autoRefreshTimer = null;
+    }
     if (currentRecallController) {
       try {
         currentRecallController.abort();
@@ -489,7 +495,48 @@ export function createArcLedgerController({
     return false;
   }
 
-  async function persistLedger(ledger, { immediate = false } = {}) {
+  function runAutoStaticRefresh({ force = false } = {}) {
+    const ctx = getContext();
+    const settings = getSettings();
+    if (!activeLedger || !settings.enabled || ctx?.groupId || runtimeStatus.sleeping) return null;
+    const prevText = lastCompiledSnapshot.staticText || '';
+    const staticOpts = {
+      ...getStaticCompileOptions(activeLedger),
+      ...(force ? { forceRefresh: true } : {}),
+    };
+    const { snapshot } = getOrRefreshStaticPrefix(activeLedger, staticOpts);
+    const nextText = snapshot?.text || '';
+    lastCompiledSnapshot = {
+      ...lastCompiledSnapshot,
+      staticText: nextText,
+      staticTokens: snapshot?.tokenEstimate ?? snapshot?.tokenCount ?? 0,
+      budgetTokens: staticOpts.budgetTokens,
+      frozenAtFloor: snapshot?.checkpointFloor ?? snapshot?.frozenAtFloor ?? -1,
+      reusedTurns: snapshot?.reusedTurns || 0,
+      compiledAt: Date.now(),
+    };
+    // Byte-identical diff skip: avoid redundant prompt re-injection when static text is unchanged
+    if (nextText !== prevText && ctx && !ctx.groupId) {
+      injectPrompts(ctx, nextText, lastCompiledSnapshot.dynamicText, settings.injectionDepth ?? 1);
+      emitStatusChange();
+    }
+    return snapshot;
+  }
+
+  function scheduleAutoStaticRefresh({ delayMs = 400 } = {}) {
+    const settings = getSettings();
+    if (settings.autoRefreshStaticPrefix === false || !settings.enabled || !activeLedger || runtimeStatus.sleeping) {
+      return;
+    }
+    if (autoRefreshTimer) clearTimeout(autoRefreshTimer);
+    autoRefreshTimer = setTimeout(() => {
+      autoRefreshTimer = null;
+      runAutoStaticRefresh({ force: activeLedger?.staticPrefixSnapshot === null });
+    }, Math.max(0, delayMs));
+    autoRefreshTimer.unref?.();
+  }
+
+  async function persistLedger(ledger, { immediate = false, skipAutoRefresh = false } = {}) {
     const ctx = getContext();
     if (!ctx || !ledger || ctx.groupId) return null;
     if (ledger !== activeLedger) return null;
@@ -502,6 +549,9 @@ export function createArcLedgerController({
       await ctx.saveMetadata();
     } else {
       ctx.saveMetadataDebounced?.();
+    }
+    if (!skipAutoRefresh && ledger.staticPrefixSnapshot === null) {
+      scheduleAutoStaticRefresh();
     }
     return ref;
   }
@@ -936,6 +986,13 @@ export function createArcLedgerController({
     await refreshMvuMirror(ctx, activeLedger);
 
     syncMode3Tools(ctx, activeLedger);
+    const hasLedgerContent =
+      (activeLedger.observations?.length || 0) > 0 ||
+      Object.keys(activeLedger.peers || {}).length > 0 ||
+      Object.keys(activeLedger.customTables || {}).length > 0;
+    if (hasLedgerContent && getSettings().autoRefreshStaticPrefix !== false && !runtimeStatus.sleeping) {
+      runAutoStaticRefresh({ force: false });
+    }
     runtimeStatus.state = 'idle';
     runtimeStatus.label = '就绪';
     emitStatusChange();
@@ -1358,7 +1415,7 @@ export function createArcLedgerController({
     };
     if (ctx && !ctx.groupId) {
       injectPrompts(ctx, snapshot.text, lastCompiledSnapshot.dynamicText, getSettings().injectionDepth ?? 1);
-      await persistLedger(activeLedger, { immediate: false });
+      await persistLedger(activeLedger, { immediate: false, skipAutoRefresh: true });
     }
     emitStatusChange();
     return snapshot;
@@ -2232,6 +2289,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                 <span>全局请求超时（秒，默认 600s = 10 分钟）</span>
                 <input class="arc-input" type="number" id="arc-cfg-timeout-sec" min="10" max="3600" style="width:86px;" value="${escapeHtml(Math.max(10, Math.round((Number(settings.requestTimeoutSec) || Math.round((Number(settings.observerApiConfig?.timeoutMs) || 600000) / 1000)))))}"/>
               </label>
+              <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
+                <input type="checkbox" id="arc-cfg-auto-refresh-static" ${settings.autoRefreshStaticPrefix !== false ? 'checked' : ''}/> 改动后自动刷新静态快照（400ms 防抖合并）
+              </label>
             </div>
             <div class="arc-toolbar">
               <button class="arc-btn primary" id="arc-save-all-cfg">💾 保存全部配置</button>
@@ -2771,9 +2831,18 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         render();
       });
       backdrop.querySelectorAll('.arc-tab-btn').forEach(btn => {
-        btn.addEventListener('click', () => {
+        btn.addEventListener('click', async () => {
           if (activeTab === 'overview') saveOverviewForm();
           activeTab = btn.dataset.tab;
+          const curLedger = controller.getActiveLedger();
+          if (
+            activeTab === 'trace' &&
+            curLedger &&
+            curLedger.staticPrefixSnapshot === null &&
+            controller.getSettings().autoRefreshStaticPrefix !== false
+          ) {
+            await controller.refreshStaticPrefix();
+          }
           render({ resetScroll: true });
         });
       });
@@ -2833,6 +2902,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           autoArchiveEnabled: Boolean(backdrop.querySelector('#arc-cfg-auto-archive')?.checked),
           archiveEveryNFloors: Math.max(1, Math.min(50, Math.floor(Number(backdrop.querySelector('#arc-cfg-archive-every')?.value) || 1))),
           skipLatestFloor: Boolean(backdrop.querySelector('#arc-cfg-skip-latest')?.checked),
+          autoRefreshStaticPrefix: Boolean(backdrop.querySelector('#arc-cfg-auto-refresh-static')?.checked),
           reflectorInterval: Math.max(0, Math.min(100, Math.floor(Number(backdrop.querySelector('#arc-cfg-reflector-interval')?.value) || 0))),
           requestTimeoutSec: timeoutSec,
           apiConfig: {
@@ -2929,7 +2999,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           render();
         });
       });
-      for (const sel of ['#arc-cfg-auto-archive', '#arc-cfg-archive-every', '#arc-cfg-skip-latest', '#arc-cfg-reflector-interval', '#arc-cfg-timeout-sec']) {
+      for (const sel of ['#arc-cfg-auto-archive', '#arc-cfg-archive-every', '#arc-cfg-skip-latest', '#arc-cfg-auto-refresh-static', '#arc-cfg-reflector-interval', '#arc-cfg-timeout-sec']) {
         backdrop.querySelector(sel)?.addEventListener('change', async () => {
           saveOverviewForm();
           await controller.syncWaterlineNow();
