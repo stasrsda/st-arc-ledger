@@ -35,7 +35,7 @@ import {
 
 const VALID_FRAMES = new Set(['present', 'flashback', 'dream', 'hypothetical', 'ooc']);
 const NON_PRESENT_FRAMES = new Set(['flashback', 'dream', 'hypothetical', 'ooc']);
-const DEFAULT_OBSERVER_BATCH_SIZE = 5;
+const DEFAULT_OBSERVER_BATCH_SIZE = 10;
 const DEFAULT_STATIC_BUDGET_TOKENS = 18000;
 const DEFAULT_EPOCH_TRIGGER_RATIO = 0.55;
 
@@ -458,6 +458,7 @@ export async function runObserverBatch({
   decisionRouter,
   expectedSessionToken,
   isBackfill = false,
+  batchSize = DEFAULT_OBSERVER_BATCH_SIZE,
   signal,
 } = {}) {
   const result = {
@@ -514,12 +515,13 @@ export async function runObserverBatch({
 
   if (eligibleItems.length === 0) return result;
 
-  for (let start = 0; start < eligibleItems.length; start += DEFAULT_OBSERVER_BATCH_SIZE) {
+  const effectiveBatchSize = Math.max(1, Math.floor(Number(batchSize) || DEFAULT_OBSERVER_BATCH_SIZE));
+  for (let start = 0; start < eligibleItems.length; start += effectiveBatchSize) {
     if (isSessionTokenStale(ledger, expectedSessionToken)) {
       return result;
     }
 
-    const batchItems = eligibleItems.slice(start, start + DEFAULT_OBSERVER_BATCH_SIZE);
+    const batchItems = eligibleItems.slice(start, start + effectiveBatchSize);
     const batchFloors = batchItems.map(item => item.floor);
     const { annotatedText, sentenceMap } = annotateMessagesForExtraction(batchItems);
     const itemByFloor = new Map(batchItems.map(item => [item.floor, item]));
@@ -608,14 +610,21 @@ export async function runObserverBatch({
         ledger?.worldState?.sceneState?.presentPeers ||
         draft.peerSignals.map(p => p.id).filter(Boolean);
 
-      const audit = await consultDecisionRouter({
-        decisionRouter,
-        floorText: floorItem.rawText,
-        draft,
-        presentPeers,
-        isBackfill,
-        signal,
-      });
+      const hasAuditablePayload =
+        (draft.observations && draft.observations.length > 0) ||
+        Boolean(draft.worldUpdates) ||
+        (draft.customTableOps && draft.customTableOps.length > 0);
+
+      const audit = hasAuditablePayload
+        ? await consultDecisionRouter({
+            decisionRouter,
+            floorText: floorItem.rawText,
+            draft,
+            presentPeers,
+            isBackfill,
+            signal,
+          })
+        : { proceed: true, draft };
 
       if (isSessionTokenStale(ledger, expectedSessionToken)) {
         return result;
@@ -768,6 +777,7 @@ export async function runDialecticReflector({
   decisionRouter,
   staticBudgetTokens = DEFAULT_STATIC_BUDGET_TOKENS,
   expectedSessionToken,
+  onlyTouchedPeers = false,
   signal,
 } = {}) {
   const emptyResult = {
@@ -792,6 +802,7 @@ export async function runDialecticReflector({
   const aliasProposals = [];
   let hadLlmWork = false;
 
+  const lastReflFloor = Number.isInteger(ledger.lastReflectorFloor) ? ledger.lastReflectorFloor : -1;
   for (const peer of activePeers) {
     if (isSessionTokenStale(ledger, expectedSessionToken)) {
       return emptyResult;
@@ -799,6 +810,12 @@ export async function runDialecticReflector({
 
     const visibleInput = buildPerPeerVisibleInput(ledger, peer.id);
     if (!visibleInput.peer) continue;
+    if (onlyTouchedPeers) {
+      const hasRelevantObs = visibleInput.visibleObservations.some(
+        obs => (obs.sourceFloor ?? 0) > lastReflFloor,
+      );
+      if (!hasRelevantObs) continue;
+    }
 
     const userPrompt = JSON.stringify({
       currentFloor,

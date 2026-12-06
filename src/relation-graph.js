@@ -187,19 +187,31 @@ export function buildRelationGraphView({
     return hay.includes(q);
   };
 
-  // Detect bidirectional edge pairs to curve them apart
-  const pairSet = new Set(relations.map(r => `${r.fromId}::${r.toId}`));
+  // Merge bidirectional / duplicate edges between the same pair {A, B} into ONE single clean line
+  const pairMap = new Map();
+  for (const r of relations) {
+    if (!r || !r.fromId || !r.toId || r.fromId === r.toId) continue;
+    if (!pos.has(r.fromId) || !pos.has(r.toId)) continue;
+    const [a, b] = r.fromId < r.toId ? [r.fromId, r.toId] : [r.toId, r.fromId];
+    const key = `${a}::${b}`;
+    if (!pairMap.has(key)) {
+      pairMap.set(key, { a, b, rels: [] });
+    }
+    pairMap.get(key).rels.push(r);
+  }
 
   const edgeSvgs = [];
-  for (const r of relations) {
-    const p1 = pos.get(r.fromId);
-    const p2 = pos.get(r.toId);
-    if (!p1 || !p2 || r.fromId === r.toId) continue;
+  for (const { a, b, rels } of pairMap.values()) {
+    // Orient from centerId outward when directly connected to center
+    const fromId = b === centerId ? b : a;
+    const toId = b === centerId ? a : b;
+    const p1 = pos.get(fromId);
+    const p2 = pos.get(toId);
+    if (!p1 || !p2) continue;
 
-    const isDirect = r.fromId === centerId || r.toId === centerId;
-    const hasOpenKnot = Array.isArray(r.openKnots) && r.openKnots.some(k => (k?.status || 'open') === 'open');
-    const hasSecret = Array.isArray(r.secretsWithheld) && r.secretsWithheld.length > 0;
-    const isBi = pairSet.has(`${r.toId}::${r.fromId}`);
+    const isDirect = fromId === centerId || toId === centerId;
+    const hasOpenKnot = rels.some(r => Array.isArray(r.openKnots) && r.openKnots.some(k => (k?.status || 'open') === 'open'));
+    const hasSecret = rels.some(r => Array.isArray(r.secretsWithheld) && r.secretsWithheld.length > 0);
 
     const dx = p2.x - p1.x;
     const dy = p2.y - p1.y;
@@ -207,39 +219,44 @@ export function buildRelationGraphView({
     const ux = dx / dist;
     const uy = dy / dist;
 
-    // Trim endpoints to stop cleanly outside node border
-    const trimStart = r.fromId === centerId ? 28 : 22;
-    const trimEnd = r.toId === centerId ? 30 : 25;
+    // Trim endpoints cleanly outside node borders
+    const trimStart = fromId === centerId ? 28 : 22;
+    const trimEnd = toId === centerId ? 28 : 22;
     const sx = p1.x + ux * trimStart;
     const sy = p1.y + uy * trimStart;
     const ex = p2.x - ux * trimEnd;
     const ey = p2.y - uy * trimEnd;
 
-    // Normal vector for gentle Bezier curve
+    // Subtle single curve (no dual-line clutter, no arrowheads)
     const nx = -uy;
     const ny = ux;
-    const bend = isBi ? 26 : (isDirect ? 12 : 18);
+    const bend = isDirect ? 8 : 14;
     const mx = (sx + ex) / 2 + nx * bend;
     const my = (sy + ey) / 2 + ny * bend;
 
-    // Midpoint on quadratic Bezier (t=0.5) for label placement
     const lx = 0.25 * sx + 0.5 * mx + 0.25 * ex;
     const ly = 0.25 * sy + 0.5 * my + 0.25 * ey;
 
     const stroke = hasOpenKnot ? '#f87171' : (hasSecret ? '#c084fc' : (isDirect ? '#cbd5e1' : '#64748b'));
-    const markerId = hasOpenKnot ? 'arc-arrow-knot' : (hasSecret ? 'arc-arrow-secret' : 'arc-arrow-norm');
-    const opacity = isDirect ? 0.92 : 0.22;
+    const opacity = isDirect ? 0.88 : 0.22;
     const strokeWidth = isDirect ? (hasOpenKnot ? 2.4 : 1.8) : 1.1;
     const dash = hasSecret ? 'stroke-dasharray="5 4"' : '';
 
-    const lbl = shortLabel(r.label || r.surfaceAttitude || '', 8);
-    const edgeTitle = `${nodeMap.get(r.fromId)?.name || r.fromId} → ${nodeMap.get(r.toId)?.name || r.toId}: ${r.label || r.surfaceAttitude || '关系'}`;
+    // Pick a single concise label: prefer center-outgoing or non-empty deduplicated label
+    const preferredRel = rels.find(r => r.fromId === centerId && (r.label || r.surfaceAttitude))
+      || rels.find(r => r.label)
+      || rels[0];
+    const lbl = shortLabel(preferredRel?.label || preferredRel?.surfaceAttitude || '', 8);
+
+    const edgeTitle = rels
+      .map(r => `${nodeMap.get(r.fromId)?.name || r.fromId} → ${nodeMap.get(r.toId)?.name || r.toId}: ${r.label || r.surfaceAttitude || '关系'}`)
+      .join('\n');
 
     edgeSvgs.push(`
-      <g class="arc-graph-edge ${isDirect ? 'is-direct' : 'is-bg'}" data-rel-id="${esc(r.id || '')}" data-from="${esc(r.fromId)}" data-to="${esc(r.toId)}" opacity="${opacity}">
+      <g class="arc-graph-edge ${isDirect ? 'is-direct' : 'is-bg'}" data-from="${esc(fromId)}" data-to="${esc(toId)}" opacity="${opacity}">
         <title>${esc(edgeTitle)}</title>
         <path d="M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}"
-          fill="none" stroke="${stroke}" stroke-width="${strokeWidth}" ${dash} marker-end="url(#${markerId})" />
+          fill="none" stroke="${stroke}" stroke-width="${strokeWidth}" ${dash} />
         ${lbl && isDirect ? `
           <rect x="${(lx - lbl.length * 5.6 - 5).toFixed(1)}" y="${(ly - 9).toFixed(1)}" width="${(lbl.length * 11.2 + 10).toFixed(1)}" height="18" rx="4" fill="rgba(15, 23, 42, 0.86)" stroke="rgba(148,163,184,0.22)" stroke-width="0.7"/>
           <text x="${lx.toFixed(1)}" y="${(ly + 3.5).toFixed(1)}" text-anchor="middle" fill="${hasOpenKnot ? '#fecaca' : '#e2e8f0'}" font-size="11">${esc(lbl)}</text>
@@ -317,6 +334,6 @@ export function buildRelationGraphView({
     centerId,
     legendItems: Array.from(factionColorMap.values()),
     nodeCount: allNodes.length,
-    edgeCount: relations.length,
+    edgeCount: pairMap.size,
   };
 }

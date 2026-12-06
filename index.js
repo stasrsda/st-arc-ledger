@@ -697,6 +697,7 @@ export function createArcLedgerController({
           decisionRouter,
           expectedSessionToken,
           isBackfill: false,
+          batchSize: Math.max(10, floors.length),
           signal: ctrl.signal,
         });
 
@@ -710,9 +711,11 @@ export function createArcLedgerController({
           return res;
         }
 
-        const interval = Math.max(1, Number(settings.reflectorInterval) || 6);
+        const rawReflInterval = Number(settings.reflectorInterval);
+        const interval = Number.isFinite(rawReflInterval) ? rawReflInterval : 6;
         const lastRefl = Number.isInteger(ledger.lastReflectorFloor) ? ledger.lastReflectorFloor : -1;
         if (
+          interval > 0 &&
           res.processedFloors.length > 0 &&
           ledger.lastArchivedFloor - lastRefl >= interval
         ) {
@@ -723,6 +726,7 @@ export function createArcLedgerController({
             decisionRouter,
             staticBudgetTokens: getStaticCompileOptions(ledger).budgetTokens,
             expectedSessionToken,
+            onlyTouchedPeers: true,
             signal: ctrl.signal,
           });
           if (reflRes?.ran && !ctrl.signal.aborted && ledger === activeLedger && ledger.sessionToken === expectedSessionToken) {
@@ -1087,7 +1091,8 @@ export function createArcLedgerController({
     inFlightWriteControllers.add(ctrl);
     const { decisionRouter, embeddingRecall } = buildEnhancementSlots();
     const settings = getSettings();
-    const reflectorInterval = Math.max(1, Number(settings.reflectorInterval) || 6);
+    const rawReflInterval = Number(settings.reflectorInterval);
+    const reflectorInterval = Number.isFinite(rawReflInterval) ? rawReflInterval : 6;
 
     try {
       for (let i = 0; i < allPending.length; i += Math.max(1, batchSize)) {
@@ -1107,6 +1112,7 @@ export function createArcLedgerController({
           decisionRouter,
           expectedSessionToken,
           isBackfill: true,
+          batchSize: Math.max(10, slice.length),
           signal: ctrl.signal,
         });
 
@@ -1122,6 +1128,7 @@ export function createArcLedgerController({
 
         const lastRefl = Number.isInteger(ledgerRef.lastReflectorFloor) ? ledgerRef.lastReflectorFloor : -1;
         if (
+          reflectorInterval > 0 &&
           res.processedFloors.length > 0 &&
           ledgerRef.lastArchivedFloor - lastRefl >= reflectorInterval
         ) {
@@ -1132,6 +1139,7 @@ export function createArcLedgerController({
             decisionRouter,
             staticBudgetTokens: getStaticCompileOptions(ledgerRef).budgetTokens,
             expectedSessionToken,
+            onlyTouchedPeers: true,
             signal: ctrl.signal,
           });
           if (reflRes?.ran && !ctrl.signal.aborted && ledgerRef === activeLedger && ledgerRef.sessionToken === expectedSessionToken) {
