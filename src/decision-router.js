@@ -266,7 +266,12 @@ function isOpenAiStyleConfig(cfg) {
   return false;
 }
 
-function buildRouterTransport(cfg, systemPrompt, userPrompt) {
+function isNativeDecisionsApiConfig(cfg) {
+  if (isOpenAiStyleConfig(cfg)) return false;
+  return /decision/i.test(String(cfg.model || ''));
+}
+
+function buildRouterTransport(cfg, systemPrompt, userPrompt, nativeDecisionsSpec = null) {
   const cleanBase = String(cfg.baseUrl || DEFAULT_DECISION_ROUTER_CONFIG.baseUrl)
     .trim()
     .replace(/\/+$/, '');
@@ -291,6 +296,23 @@ function buildRouterTransport(cfg, systemPrompt, userPrompt) {
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userPrompt },
         ],
+      },
+    };
+  }
+
+  if (isNativeDecisionsApiConfig(cfg) && nativeDecisionsSpec) {
+    const endpoint = cleanBase.endsWith('/decisions:create')
+      ? cleanBase
+      : `${cleanBase}/decisions:create`;
+    const headers = { 'Content-Type': 'application/json' };
+    if (apiKey) headers['x-goog-api-key'] = apiKey;
+    return {
+      endpoint,
+      headers,
+      body: {
+        model,
+        input: String(nativeDecisionsSpec.input || ''),
+        questions: nativeDecisionsSpec.questions || {},
       },
     };
   }
@@ -368,6 +390,18 @@ function extractRouterJsonPayload(data, status, rawText) {
         rawSnippet: rawText,
       }),
     };
+  }
+
+  if (data.answers && typeof data.answers === 'object' && !Array.isArray(data.answers)) {
+    const mapped = {};
+    for (const [qid, ans] of Object.entries(data.answers)) {
+      if (!ans || typeof ans !== 'object') continue;
+      if (typeof ans.noul === 'number') mapped[qid] = ans.noul >= 0.5;
+      else if (typeof ans.score === 'number') mapped[qid] = ans.score;
+      else if (typeof ans.choice === 'string') mapped[qid] = ans.choice;
+      else if (ans.value !== undefined) mapped[qid] = ans.value;
+    }
+    return { ok: true, payload: { decisions: mapped } };
   }
 
   let extractedText = null;
@@ -535,8 +569,8 @@ export function createDecisionRouter(config = {}, { fetchImpl, onError, backoffB
 
   const isEnabled = () => Boolean(cfg.enabled);
 
-  async function runPrompt({ systemPrompt, userPrompt, isBackfill = false, signal, buildFallback }) {
-    const transport = buildRouterTransport(cfg, systemPrompt, userPrompt);
+  async function runPrompt({ systemPrompt, userPrompt, nativeDecisionsSpec = null, isBackfill = false, signal, buildFallback }) {
+    const transport = buildRouterTransport(cfg, systemPrompt, userPrompt, nativeDecisionsSpec);
     const httpRes = await executeSlotJsonRequest({
       slot: 'decision_router',
       endpoint: transport.endpoint,
@@ -591,6 +625,15 @@ export function createDecisionRouter(config = {}, { fetchImpl, onError, backoffB
       const res = await runPrompt({
         systemPrompt: 'Respond with JSON {"ok": true}.',
         userPrompt: '{"ping": true}',
+        nativeDecisionsSpec: {
+          input: 'Health check ping for ArcLedger Decision Router.',
+          questions: {
+            ok: {
+              type: 'noul',
+              instructions: 'Is this a valid health check ping?',
+            },
+          },
+        },
         signal,
         buildFallback: (diag, extra) => ({
           ok: false,
@@ -632,9 +675,36 @@ export function createDecisionRouter(config = {}, { fetchImpl, onError, backoffB
         candidates: normalized.map(c => ({ key: `cand_${c.id}`, id: c.id, text: c.text })),
       });
 
+      const nativeQuestions = {
+        trigger_deep_recall: {
+          type: 'noul',
+          instructions: 'Does the latest RP turn contain subtext, unresolved tension, an old item/person/promise cue, or require deep memory recall?',
+        },
+        scene_changed: {
+          type: 'noul',
+          instructions: 'Did the scene location or active characters change in this turn?',
+        },
+      };
+      for (const c of normalized.slice(0, 80)) {
+        nativeQuestions[`cand_${c.id}`] = {
+          type: 'score',
+          instructions: `How strongly does this turn resonate with memory candidate [${c.id}]: ${c.text.slice(0, 260)}?`,
+          criteria: {
+            0: 'Unrelated to this turn.',
+            1: 'Weakly or tangentially related.',
+            2: 'Clearly relevant context or emotional resonance.',
+            3: 'Directly triggered subtext, promise, or must-recall memory.',
+          },
+        };
+      }
+
       const res = await runPrompt({
         systemPrompt,
         userPrompt,
+        nativeDecisionsSpec: {
+          input: String(contextText || '(empty turn)').slice(0, 48000),
+          questions: nativeQuestions,
+        },
         isBackfill,
         signal,
         buildFallback: makeFallback,
@@ -699,6 +769,26 @@ export function createDecisionRouter(config = {}, { fetchImpl, onError, backoffB
       const res = await runPrompt({
         systemPrompt,
         userPrompt,
+        nativeDecisionsSpec: {
+          input: `Floor text:\n${String(floorText || '').slice(0, 12000)}\n\nPresent peers: ${JSON.stringify(presentPeers)}\n\nDraft:\n${JSON.stringify(draft).slice(0, 12000)}`,
+          questions: {
+            ok: {
+              type: 'noul',
+              instructions: 'Is this memory write draft factual, grounded in the floor text, and free of hallucination or melodramatic purple prose?',
+            },
+            frame: {
+              type: 'choice',
+              instructions: 'Which narrative reality frame does this floor belong to?',
+              criteria: {
+                present: 'Happening in present story reality.',
+                flashback: 'A past memory or flashback.',
+                dream: 'A dream, nightmare, or illusion.',
+                hypothetical: 'A hypothetical scenario or joke.',
+                ooc: 'Out-of-character meta instruction.',
+              },
+            },
+          },
+        },
         isBackfill,
         signal,
         buildFallback: makeFallback,
@@ -773,9 +863,27 @@ export function createDecisionRouter(config = {}, { fetchImpl, onError, backoffB
       ].join('\n');
       const userPrompt = JSON.stringify({ queryText, candidates });
 
+      const rerankQuestions = {};
+      for (const c of normalized.slice(0, 80)) {
+        rerankQuestions[`cand_${c.id}`] = {
+          type: 'score',
+          instructions: `How relevant is archived memory [${c.id}]: ${c.text.slice(0, 260)} to the query context?`,
+          criteria: {
+            0: 'Irrelevant.',
+            1: 'Slightly related.',
+            2: 'Relevant background.',
+            3: 'Highly relevant or directly answers the subtext/query.',
+          },
+        };
+      }
+
       const res = await runPrompt({
         systemPrompt,
         userPrompt,
+        nativeDecisionsSpec: {
+          input: String(queryText || '(empty query)').slice(0, 32000),
+          questions: rerankQuestions,
+        },
         isBackfill: false,
         signal,
         buildFallback: makeFallback,
