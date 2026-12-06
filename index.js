@@ -2853,6 +2853,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                   <button class="arc-btn primary arc-tbl-ai-seed" data-tid="${escapeHtml(tid)}">✨ AI 补齐初始行</button>
                   <button class="arc-btn arc-tbl-add-col" data-tid="${escapeHtml(tid)}">＋ 加一列</button>
                   <button class="arc-btn arc-tbl-add-row" data-tid="${escapeHtml(tid)}">＋ 加一行</button>
+                  <button class="arc-btn warn arc-tbl-clear-rows" data-tid="${escapeHtml(tid)}">🧹 清空表行</button>
                   <button class="arc-btn danger arc-tbl-del" data-tid="${escapeHtml(tid)}">删除表</button>
                 </div>
               </div>
@@ -2865,7 +2866,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                   </tr>
                 </thead>
                 <tbody>
-                  ${rows.map(row => {
+                  ${rows.map((row, rowIdx) => {
                     const pkVal = String(row?.[pk] ?? '');
                     return `
                     <tr>
@@ -2883,7 +2884,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                         }
                         return `<td style="vertical-align:top;"><input class="arc-input arc-tbl-cell" data-tid="${escapeHtml(tid)}" data-pk="${escapeHtml(pkVal)}" data-col="${escapeHtml(c.key)}" style="width:100%;min-width:72px;" value="${escapeHtml(strVal)}"/></td>`;
                       }).join('')}
-                      <td style="vertical-align:top;"><button class="arc-btn arc-tbl-row-lock" data-tid="${escapeHtml(tid)}" data-pk="${escapeHtml(pkVal)}">${row.userLocked ? '🔓' : '🔒'}</button></td>
+                      <td style="vertical-align:top;white-space:nowrap;">
+                        <button class="arc-btn arc-tbl-row-lock" data-tid="${escapeHtml(tid)}" data-pk="${escapeHtml(pkVal)}" title="${row.userLocked ? '解锁此行' : '锁定此行'}">${row.userLocked ? '🔓' : '🔒'}</button>
+                        <button class="arc-btn danger arc-tbl-del-row" data-tid="${escapeHtml(tid)}" data-pk="${escapeHtml(pkVal)}" data-idx="${rowIdx}" title="删除此行">🗑️</button>
+                      </td>
                     </tr>
                   `;
                   }).join('') || `<tr><td colspan="${cols.length + 1}" class="arc-muted" style="text-align:center;">暂无数据行</td></tr>`}
@@ -3870,6 +3874,43 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           cur.staticPrefixSnapshot = null;
           await controller.saveActiveLedger({ immediate: false });
           render();
+        });
+      });
+      backdrop.querySelectorAll('.arc-tbl-clear-rows').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const cur = controller.getActiveLedger();
+          const tbl = cur?.customTables?.[btn.dataset.tid];
+          if (!cur || !tbl || !Array.isArray(tbl.rows)) return;
+          if (tbl.rows.length === 0) return;
+          if (!confirm(`确认清空「${tbl.schema?.name || btn.dataset.tid}」的全部 ${tbl.rows.length} 行数据？（表头结构会保留）`)) return;
+          tbl.rows = [];
+          cur.staticPrefixSnapshot = null;
+          cur.updatedAt = Date.now();
+          await controller.saveActiveLedger({ immediate: true });
+          render();
+        });
+      });
+      backdrop.querySelectorAll('.arc-tbl-del-row').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const cur = controller.getActiveLedger();
+          const tbl = cur?.customTables?.[btn.dataset.tid];
+          if (!cur || !tbl || !Array.isArray(tbl.rows)) return;
+          const pk = tbl.schema?.primaryKey || tbl.schema?.columns?.[0]?.key || 'id';
+          const targetPk = btn.dataset.pk;
+          let idx = tbl.rows.findIndex(r => String(r?.[pk] ?? '') === targetPk);
+          if (idx < 0) {
+            const parsedIdx = Number(btn.dataset.idx);
+            if (Number.isInteger(parsedIdx) && parsedIdx >= 0 && parsedIdx < tbl.rows.length) {
+              idx = parsedIdx;
+            }
+          }
+          if (idx >= 0) {
+            tbl.rows.splice(idx, 1);
+            cur.staticPrefixSnapshot = null;
+            cur.updatedAt = Date.now();
+            await controller.saveActiveLedger({ immediate: true });
+            render();
+          }
         });
       });
       backdrop.querySelectorAll('.arc-tbl-del').forEach(btn => {
