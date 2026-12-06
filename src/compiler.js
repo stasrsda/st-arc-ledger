@@ -146,6 +146,16 @@ function formatRelationLine(ledger, rel) {
   if (rel.surfaceAttitude) parts.push(`表层:${rel.surfaceAttitude}`);
   if (rel.innerAttitude) parts.push(`内在:${rel.innerAttitude}`);
   if (rel.emotionalArc) parts.push(`走向:${rel.emotionalArc}`);
+  if (Array.isArray(rel.attitudeHistory) && rel.attitudeHistory.length > 0) {
+    const trail = rel.attitudeHistory
+      .slice(-8)
+      .map(h => {
+        const seg = [h.surfaceAttitude ? `表:${h.surfaceAttitude}` : '', h.innerAttitude ? `里:${h.innerAttitude}` : ''].filter(Boolean).join('/');
+        return `#${h.floor ?? 0}楼[${seg}]`;
+      })
+      .filter(Boolean);
+    if (trail.length > 0) parts.push(`过往态度轨迹:${trail.join(' → ')}`);
+  }
 
   const openKnots = Array.isArray(rel.openKnots)
     ? rel.openKnots.filter(k => k && k.status !== 'resolved')

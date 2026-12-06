@@ -644,6 +644,34 @@ test('applyObserverDelta resolves peerSignals.peerId alias and never creates nam
   assert.equal(ledger.peers.peer_su_wantang.currentMindset, '担心药铺亏空');
 });
 
+test('relation attitudeHistory auto-records previous attitudes on change and prunes on truncateFromFloor', () => {
+  const ledger = createEmptyLedger({ ledgerId: 'lg_att_hist', boundChatId: 'c_att_hist' });
+  applyObserverDelta(ledger, 0, {
+    peerSignals: [{ id: 'peer_su', name: '苏晚月', tier: 'core' }],
+    relations: [{ fromId: 'peer_su', toId: 'user', label: '姨甥', surfaceAttitude: '冷淡挑剔', innerAttitude: '担忧成器' }],
+  }, { floorFingerprint: computeFingerprint('f0') });
+
+  applyObserverDelta(ledger, 4, {
+    relations: [{ fromId: 'peer_su', toId: 'user', surfaceAttitude: '嘴硬心软', innerAttitude: '暗自认可其谋划', emotionalArc: '冷淡挑剔 → 暗自认可' }],
+  }, { floorFingerprint: computeFingerprint('f4') });
+
+  applyObserverDelta(ledger, 10, {
+    relations: [{ fromId: 'peer_su', toId: 'user', surfaceAttitude: '直率配合', innerAttitude: '视为主心骨' }],
+  }, { floorFingerprint: computeFingerprint('f10') });
+
+  const rel = ledger.relations.find(r => r.fromId === 'peer_su' && r.toId === 'user');
+  assert.equal(rel.attitudeHistory.length, 2);
+  assert.equal(rel.attitudeHistory[0].floor, 0);
+  assert.equal(rel.attitudeHistory[0].surfaceAttitude, '冷淡挑剔');
+  assert.equal(rel.attitudeHistory[1].floor, 4);
+  assert.equal(rel.attitudeHistory[1].innerAttitude, '暗自认可其谋划');
+
+  truncateFromFloor(ledger, 4, { mode: 'delete' });
+  assert.equal(rel.attitudeHistory.length, 1);
+  assert.equal(rel.attitudeHistory[0].floor, 0);
+});
+
+
 
 
 

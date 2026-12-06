@@ -2347,6 +2347,17 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                   <input class="arc-input arc-rel-surface" data-id="${escapeHtml(r.id)}" placeholder="表面态度" value="${escapeHtml(r.surfaceAttitude || '')}"/>
                   <input class="arc-input arc-rel-inner" data-id="${escapeHtml(r.id)}" placeholder="内心真实态度" value="${escapeHtml(r.innerAttitude || '')}"/>
                 </div>
+                <div style="margin-top:5px;">
+                  <input class="arc-input arc-rel-arc" data-id="${escapeHtml(r.id)}" style="width:100%;" placeholder="情感演变弧光（如：初遇戒备 → 共患难改观 → 渐生信赖）" value="${escapeHtml(r.emotionalArc || '')}"/>
+                </div>
+                ${Array.isArray(r.attitudeHistory) && r.attitudeHistory.length > 0 ? `
+                  <details style="margin-top:4px;">
+                    <summary class="arc-muted" style="cursor:pointer;">🕰️ 过往态度演变轨迹 (${r.attitudeHistory.length} 条)</summary>
+                    <div class="arc-muted" style="padding:4px 0 0 8px;line-height:1.6;">
+                      ${r.attitudeHistory.map(h => `<div>#${h.floor ?? 0}楼：表「${escapeHtml(h.surfaceAttitude || '-')}」 / 里「${escapeHtml(h.innerAttitude || '-')}」</div>`).join('')}
+                    </div>
+                  </details>
+                ` : ''}
                 ${openKnots.length > 0 ? `<div class="arc-muted" style="color:#fecaca;margin-top:4px;">🔥 未解心结: ${openKnots.map(k => escapeHtml(typeof k === 'string' ? k : (k?.desc || ''))).filter(Boolean).join('；')}</div>` : ''}
                 ${secrets.length > 0 ? `<div class="arc-muted" style="color:#ddd6fe;margin-top:4px;">🤫 隐瞒秘密: ${secrets.map(s => escapeHtml(typeof s === 'string' ? s : s.desc || '')).join('；')}</div>` : ''}
               </div>
@@ -3222,6 +3233,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           const cur = controller.getActiveLedger();
           if (cur) {
             setEntityFieldLock(cur, 'relation', inp.dataset.id, 'innerAttitude', inp.value, { locked: true, sourceFloor: null });
+            cur.staticPrefixSnapshot = null;
+            await controller.saveActiveLedger({ immediate: false });
+          }
+        });
+      });
+      backdrop.querySelectorAll('.arc-rel-arc').forEach(inp => {
+        inp.addEventListener('change', async () => {
+          const cur = controller.getActiveLedger();
+          if (cur) {
+            setEntityFieldLock(cur, 'relation', inp.dataset.id, 'emotionalArc', inp.value, { locked: true, sourceFloor: null });
             cur.staticPrefixSnapshot = null;
             await controller.saveActiveLedger({ immediate: false });
           }

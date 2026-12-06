@@ -333,6 +333,7 @@ function upsertRelationInternal(ledger, rawRel, floorNum) {
       surfaceAttitude: rawRel.surfaceAttitude || '',
       innerAttitude: rawRel.innerAttitude || '',
       emotionalArc: rawRel.emotionalArc || '',
+      attitudeHistory: Array.isArray(rawRel.attitudeHistory) ? deepClone(rawRel.attitudeHistory) : [],
       openKnots: normalizeKnots(rawRel.openKnots, floorNum),
       secretsWithheld: dedupeStrings(rawRel.secretsWithheld),
       debtsAndPromises: dedupeStrings(rawRel.debtsAndPromises),
@@ -349,7 +350,28 @@ function upsertRelationInternal(ledger, rawRel, floorNum) {
 
   if (existing.userLocked === true) return;
 
+  const prevSurface = String(existing.surfaceAttitude || '').trim();
+  const prevInner = String(existing.innerAttitude || '').trim();
+  const prevFloor = existing.updatedFloor ?? existing.sourceFloor ?? 0;
+
   applyUnlockedFields(existing, rawRel, ['label', 'surfaceAttitude', 'innerAttitude', 'emotionalArc']);
+
+  const nextSurface = String(existing.surfaceAttitude || '').trim();
+  const nextInner = String(existing.innerAttitude || '').trim();
+  if ((prevSurface || prevInner) && (nextSurface !== prevSurface || nextInner !== prevInner)) {
+    if (!Array.isArray(existing.attitudeHistory)) existing.attitudeHistory = [];
+    const lastHist = existing.attitudeHistory[existing.attitudeHistory.length - 1];
+    if (!lastHist || lastHist.surfaceAttitude !== prevSurface || lastHist.innerAttitude !== prevInner) {
+      existing.attitudeHistory.push({
+        floor: prevFloor,
+        surfaceAttitude: prevSurface,
+        innerAttitude: prevInner,
+      });
+      if (existing.attitudeHistory.length > 20) {
+        existing.attitudeHistory.splice(0, existing.attitudeHistory.length - 20);
+      }
+    }
+  }
   if (!isFieldLocked(existing, 'secretsWithheld') && Array.isArray(rawRel.secretsWithheld)) {
     existing.secretsWithheld = dedupeStrings([...(existing.secretsWithheld || []), ...rawRel.secretsWithheld]);
   }
@@ -756,6 +778,9 @@ export function truncateFromFloor(ledger, fromFloor, { mode = 'delete', resetLoc
     }
     if (isDelete) {
       pruneFloorBoundFieldLocks(rel, cutoff);
+    }
+    if (Array.isArray(rel.attitudeHistory)) {
+      rel.attitudeHistory = rel.attitudeHistory.filter(h => h && (h.floor == null || h.floor < cutoff));
     }
     if (Array.isArray(rel.openKnots)) {
       const prevLen = rel.openKnots.length;
