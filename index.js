@@ -2348,7 +2348,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                   <input class="arc-input arc-rel-inner" data-id="${escapeHtml(r.id)}" placeholder="内心真实态度" value="${escapeHtml(r.innerAttitude || '')}"/>
                 </div>
                 <div style="margin-top:5px;">
-                  <input class="arc-input arc-rel-arc" data-id="${escapeHtml(r.id)}" style="width:100%;" placeholder="情感演变弧光（如：初遇戒备 → 共患难改观 → 渐生信赖）" value="${escapeHtml(r.emotionalArc || '')}"/>
+                  <input class="arc-input arc-rel-arc" data-id="${escapeHtml(r.id)}" style="width:100%;" placeholder="情感演变弧光（按既有关系与真实剧情演变记录）" value="${escapeHtml(r.emotionalArc || '')}"/>
                 </div>
                 ${Array.isArray(r.attitudeHistory) && r.attitudeHistory.length > 0 ? `
                   <details style="margin-top:4px;">
