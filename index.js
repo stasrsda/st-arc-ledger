@@ -2083,7 +2083,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             </div>
             <div class="arc-card">
               <div class="arc-card-title"><span>📊 MVU 只读镜像（含 Delta 去重）</span></div>
-              <div class="arc-muted">状态: ${mvu.detected ? `✅ 已接入 (${escapeHtml(mvu.source)})` : '未检测到 MVU'}</div>
+              <div class="arc-muted">状态: ${mvu.detected ? `✅ 已接入 (${escapeHtml(mvu.source)}) · 已追踪 ${(mvu.trackedKeys || []).length} 个字段` : '未检测到 MVU'}</div>
+              ${mvu.detected && mvu.statData && Object.keys(mvu.statData).length > 0 ? `
+                <div class="arc-muted" style="margin-top:4px;">MVU 顶层域: ${Object.keys(mvu.statData).map(k => `<span class="arc-tag">${escapeHtml(k)}</span>`).join(' ')}</div>
+                <details style="margin-top:6px;">
+                  <summary class="arc-muted" style="cursor:pointer;">展开查看已读到的 MVU 初始/当前数据 (stat_data)</summary>
+                  <pre class="arc-pre" style="max-height:180px;overflow:auto;margin-top:4px;">${escapeHtml(JSON.stringify(mvu.statData, null, 2).slice(0, 6000))}</pre>
+                </details>
+              ` : ''}
               <div class="arc-muted" style="margin-top:4px;">近期 Delta: ${escapeHtml((mvu.recentDeltas || []).slice(0, 4).map(d => (typeof d === 'string' ? d : (d?.formatted ?? (d?.path ? `${d.path}: ${d.before ?? ''} -> ${d.after ?? ''}` : JSON.stringify(d))))).join(' | ') || '无变化')}</div>
             </div>
           </div>
