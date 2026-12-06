@@ -138,7 +138,7 @@ function buildWorldbookDigest(worldInfoEntries, maxChars = MAX_WORLDBOOK_DIGEST_
 function buildCharacterCardDigest(characterCard) {
   if (!characterCard) return {};
   if (typeof characterCard === 'string') {
-    return { summary: characterCard.trim().slice(0, 3000) };
+    return { summary: characterCard.trim().slice(0, 20000) };
   }
   if (typeof characterCard !== 'object') return {};
 
@@ -146,11 +146,11 @@ function buildCharacterCardDigest(characterCard) {
   const pick = (val, limit) => (typeof val === 'string' ? val.trim().slice(0, limit) : '');
 
   return {
-    name: pick(characterCard.name || data.name, 120),
-    description: pick(characterCard.description || data.description, 2500),
-    personality: pick(characterCard.personality || data.personality, 1200),
-    scenario: pick(characterCard.scenario || data.scenario, 1500),
-    first_mes: pick(characterCard.first_mes || data.first_mes, 1200),
+    name: pick(characterCard.name || data.name, 200),
+    description: pick(characterCard.description || data.description, 20000),
+    personality: pick(characterCard.personality || data.personality, 10000),
+    scenario: pick(characterCard.scenario || data.scenario, 15000),
+    first_mes: pick(characterCard.first_mes || data.first_mes, 25000),
   };
 }
 
@@ -213,7 +213,7 @@ function normalizeCustomTableSchema(raw, usedIds, index, defaultCreatedBy = 'ai_
     columns,
     updateRule: String(raw.updateRule || '').trim(),
     injectInPrefix: raw.injectInPrefix !== false,
-    maxRowsInPrefix: Number.isFinite(maxRowsNum) && maxRowsNum > 0 ? Math.floor(maxRowsNum) : 20,
+    maxRowsInPrefix: Number.isFinite(maxRowsNum) && maxRowsNum > 0 ? Math.floor(maxRowsNum) : 60,
     createdBy: String(raw.createdBy || defaultCreatedBy).trim() || defaultCreatedBy,
   };
 }
@@ -352,7 +352,7 @@ export async function proposeCardSchemas({
           ],
           updateRule: '何时新增或更新行',
           injectInPrefix: true,
-          maxRowsInPrefix: 20,
+          maxRowsInPrefix: 60,
         },
       ],
       disableBuiltins: [],
@@ -715,7 +715,7 @@ export function exportTableTemplates(ledger) {
       columns: Array.isArray(t.schema.columns) ? t.schema.columns.map(c => ({ ...c })) : [],
       updateRule: t.schema.updateRule || '',
       injectInPrefix: t.schema.injectInPrefix !== false,
-      maxRowsInPrefix: Number.isFinite(t.schema.maxRowsInPrefix) ? t.schema.maxRowsInPrefix : 20,
+      maxRowsInPrefix: Number.isFinite(t.schema.maxRowsInPrefix) ? t.schema.maxRowsInPrefix : 60,
       createdBy: t.schema.createdBy || 'user',
     }));
 
@@ -797,7 +797,7 @@ export async function inferPeerRelations({
   if (peers.length === 0) return { relations: [] };
 
   const priorityTerms = peers.flatMap(p => [p.name]);
-  const worldbookDigest = buildWorldbookDigest(worldInfoEntries, 120000, { priorityTerms });
+  const worldbookDigest = buildWorldbookDigest(worldInfoEntries, 300000, { priorityTerms });
   const cardDigest = buildCharacterCardDigest(characterCard);
   const recentObs = (ledger?.observations || []).slice(-30).map(o => `[F${o.sourceFloor}] ${o.fact}`);
   const mvuRelHint = ledger?.mvuMirror?.statData?.人际网络 ?? ledger?.mvuMirror?.statData?.relations ?? null;
@@ -885,7 +885,7 @@ export async function seedCustomTableRows({
     .filter(p => p && p.status !== 'merged')
     .map(p => ({ id: p.id, name: p.name, aliases: p.aliases || [], tier: p.tier, summary: p.summary || '' }));
   const priorityTerms = peers.flatMap(p => [p.name, ...(p.aliases || [])]);
-  const worldbookDigest = buildWorldbookDigest(worldInfoEntries, 120000, { priorityTerms });
+  const worldbookDigest = buildWorldbookDigest(worldInfoEntries, 300000, { priorityTerms });
   const cardDigest = buildCharacterCardDigest(characterCard);
 
   const systemPrompt = String(customSystemPrompt || '').trim() || DEFAULT_TABLE_SEED_PROMPT;

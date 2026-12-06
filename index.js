@@ -690,7 +690,7 @@ export function createArcLedgerController({
           ...(namesObj?.primary ? [namesObj.primary] : []),
           ...(Array.isArray(namesObj?.additional) ? namesObj.additional : []),
         ].filter(Boolean);
-        for (const bName of bookNames.slice(0, 3)) {
+        for (const bName of bookNames.slice(0, 12)) {
           const wb = await th.getWorldbook(bName);
           if (Array.isArray(wb)) entries.push(...wb);
         }
@@ -1438,7 +1438,7 @@ export function createArcLedgerController({
       existingPeers: activeLedger?.peers || null,
       existingTables: Object.values(activeLedger?.customTables || {}).map(t => t?.schema).filter(Boolean),
       userRequest,
-      maxWorldbookChars: 120000,
+      maxWorldbookChars: 300000,
       customSystemPrompt: getSettings().customPrompts?.schemaBootstrap || '',
       apiConfig: getEffectiveApiConfig('write'),
     });

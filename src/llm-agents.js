@@ -607,7 +607,7 @@ export async function callSecondaryLLM({
               { role: 'system', content: systemPrompt },
               { role: 'user', content: userPrompt },
             ],
-            apiConfig.maxTokens || (role === 'retriever' ? 8192 : (role === 'schema_bootstrap' ? 32768 : 16384)),
+            apiConfig.maxTokens || (role === 'retriever' ? 8192 : (role === 'schema_bootstrap' ? 65536 : 32768)),
             profileOpts,
           ),
           timeoutCtrl.signal,
@@ -628,7 +628,7 @@ export async function callSecondaryLLM({
         const requestBody = {
           model: modelName,
           temperature: role === 'retriever' ? 0.1 : 0.2,
-          max_tokens: apiConfig.maxTokens || (role === 'retriever' ? 8192 : (role === 'schema_bootstrap' ? 32768 : 16384)),
+          max_tokens: apiConfig.maxTokens || (role === 'retriever' ? 8192 : (role === 'schema_bootstrap' ? 65536 : 32768)),
           ...(useStream ? { stream: true } : {}),
           messages: [
             { role: 'system', content: systemPrompt },

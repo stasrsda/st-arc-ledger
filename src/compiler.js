@@ -216,7 +216,7 @@ function formatCustomTableRows(table, mvuSets) {
   const rows = Array.isArray(table.rows) ? table.rows : [];
   if (rows.length === 0) return [];
 
-  const maxRows = Number.isFinite(schema.maxRowsInPrefix) ? Math.max(0, schema.maxRowsInPrefix) : 20;
+  const maxRows = Number.isFinite(schema.maxRowsInPrefix) ? Math.max(0, schema.maxRowsInPrefix) : 60;
   const visibleCols = (Array.isArray(schema.columns) ? schema.columns : [])
     .filter(col => !isColumnMvuTracked(col, schema.primaryKey, mvuSets));
 

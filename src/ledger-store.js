@@ -1635,7 +1635,7 @@ export function upsertCustomTableSchema(ledger, schema) {
     columns,
     updateRule: schema.updateRule || '',
     injectInPrefix: schema.injectInPrefix !== false,
-    maxRowsInPrefix: Number.isFinite(schema.maxRowsInPrefix) ? schema.maxRowsInPrefix : 20,
+    maxRowsInPrefix: Number.isFinite(schema.maxRowsInPrefix) ? schema.maxRowsInPrefix : 60,
     createdBy: schema.createdBy || 'user',
   };
 

@@ -770,7 +770,7 @@ export function createDecisionRouter(config = {}, { fetchImpl, onError, backoffB
         systemPrompt,
         userPrompt,
         nativeDecisionsSpec: {
-          input: `Floor text:\n${String(floorText || '').slice(0, 12000)}\n\nPresent peers: ${JSON.stringify(presentPeers)}\n\nDraft:\n${JSON.stringify(draft).slice(0, 12000)}`,
+          input: `Floor text:\n${String(floorText || '').slice(0, 32000)}\n\nPresent peers: ${JSON.stringify(presentPeers)}\n\nDraft:\n${JSON.stringify(draft).slice(0, 32000)}`,
           questions: {
             ok: {
               type: 'noul',
