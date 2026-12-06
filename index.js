@@ -866,6 +866,8 @@ export function createArcLedgerController({
 
     const task = (async () => {
       try {
+        const ctxNow = getContext();
+        const worldInfoEntries = ctxNow ? await collectBoundWorldbookEntries(ctxNow) : [];
         const res = await runObserverBatch({
           ledger,
           chat: chatSnapshot,
@@ -879,6 +881,7 @@ export function createArcLedgerController({
           isBackfill: false,
           batchSize: Math.max(10, floors.length),
           customSystemPrompt: settings.customPrompts?.observer || '',
+          worldInfoEntries,
           signal: ctrl.signal,
         });
 
@@ -1344,6 +1347,7 @@ export function createArcLedgerController({
     const reflectorInterval = Number.isFinite(rawReflInterval) ? rawReflInterval : 0;
 
     try {
+      const worldInfoEntries = await collectBoundWorldbookEntries(ctx);
       for (let i = 0; i < allPending.length; i += Math.max(1, batchSize)) {
         if (backfillPaused || ctrl.signal.aborted) break;
         if (ledgerRef !== activeLedger || ledgerRef.sessionToken !== expectedSessionToken) break;
@@ -1363,6 +1367,7 @@ export function createArcLedgerController({
           isBackfill: true,
           batchSize: Math.max(10, slice.length),
           customSystemPrompt: settings.customPrompts?.observer || '',
+          worldInfoEntries,
           signal: ctrl.signal,
         });
 
@@ -3795,7 +3800,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           schemaWizardStatus = `⏳ 正在为 ${btn.dataset.tid} 补齐初始数据行...`;
           try {
             const res = await controller.seedTableInitialRows(btn.dataset.tid);
-            schemaWizardStatus = `✅ 已为 ${btn.dataset.tid} 补齐 ${res.added} 行初始数据（当前共 ${res.total} 行）。`;
+            const wbStat = Number.isFinite(res.worldbookDigestChars)
+              ? `（已读世界书 ${res.worldbookEntriesCount} 条 / ${res.worldbookDigestChars.toLocaleString()} 字）`
+              : '';
+            schemaWizardStatus = `✅ 已为 ${btn.dataset.tid} 补齐 ${res.added} 行初始数据（当前共 ${res.total} 行）${wbStat}。`;
             render();
           } catch (err) {
             schemaWizardStatus = `❌ 补齐失败: ${err.message}`;

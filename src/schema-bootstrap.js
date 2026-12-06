@@ -928,5 +928,11 @@ export async function seedCustomTableRows({
     ledger.staticPrefixSnapshot = null;
     ledger.updatedAt = Date.now();
   }
-  return { added, total: (table.rows || []).length };
+  return {
+    added,
+    total: (table.rows || []).length,
+    worldbookEntriesCount: Array.isArray(worldInfoEntries) ? worldInfoEntries.length : 0,
+    worldbookDigestChars: worldbookDigest.length,
+    userPromptChars: userPrompt.length,
+  };
 }

@@ -343,14 +343,80 @@ export function buildObserverSystemPrompt(isMultiFloor = true) {
     '2. 严格区分叙述框架 frame：present（当前主线现实）、dream（梦境）、flashback（回忆/闪回）、hypothetical（假设/推演）、ooc（场外）。非 present 楼层严禁输出 worldUpdates 或 customTableOps。',
     '3. 严格标注信息边界 visibility（spoken | private_to_subset | inner_only）与 knownBy（确切知晓该事实的角色 ID 列表，含 "user"）。',
     '4. 档案白话硬规范（禁八股）：fact、心境、态度、心结必须用平实客观的史官/刑侦档案短语，只记录具体言行、筹码与立场，严禁网文腔、成语堆砌或心理套话（❌「心中五味杂陈」「神色莫测」「一丝不易察觉的涟漪」→ ✅「因药库欠银戒备，暂观望」「当面答应借粮，要求三日后立字据」）。',
-    '5. observations[] 每项必填字段：{ "id": "obs_<楼层>_<序号>", "category": "event|promise|secret|state", "frame": "present", "visibility": "spoken|private_to_subset|inner_only", "knownBy": ["user", ...], "fact": "必填，一句完整客观事实摘要（严禁留空或改用其他字段名）", "quoteRefs": ["M0.S1"] }。短用户消息（1~2句）最多提炼 1 条观察，严禁拆成重复条目。peerSignals[] 每项必须使用 "id"（优先复用 knownPeers 中的 id）和 "name"（角色名），不得改用 peerId 或留空；剧情中新出现且有正式姓名/明确身份的新人物可自动收录（默认 tier: "transient"），无名龙套（如「两个婆子」「路人」「衙役甲」）严禁建档。更新 customTableOps 中的长文本描写列（如外貌/体态/衣着/变化记录）时，只写实际发生变化的字段或追加变化，切勿把原有的详尽外貌描写覆盖缩写成一句概括。',
+    '5. observations[] 每项必填字段：{ "id": "obs_<楼层>_<序号>", "category": "event|promise|secret|state", "frame": "present", "visibility": "spoken|private_to_subset|inner_only", "knownBy": ["user", ...], "fact": "必填，一句完整客观事实摘要（严禁留空或改用其他字段名）", "quoteRefs": ["M0.S1"] }。短用户消息（1~2句）最多提炼 1 条观察，严禁拆成重复条目。peerSignals[] 每项必须使用 "id"（优先复用 knownPeers 中的 id）和 "name"（角色名），不得改用 peerId 或留空；剧情中新出现且有正式姓名/明确身份的新人物可自动收录（默认 tier: "transient"），无名龙套（如「两个婆子」「路人」「衙役甲」）严禁建档。更新 customTableOps 中的长文本描写列（如外貌/体态/衣着/变化记录）时：若 matchedWorldbookEntries 提供了本楼出场/提及角色的世界书设定且该角色尚未入表或表内仅有「待揭示」占位符，请先完整摘录世界书中的具体外貌/体态/衣着/饰物/生辰等原文细节填入（可写数百字长文本），再叠加本楼变化；已有详尽描写时仅追加/更新变化，切勿覆盖缩写成一句概括。',
     isMultiFloor
       ? '6. 本次为多楼层批量提取，请按 { "floors": [ { "floor": 楼层号, "frame": "...", "peerSignals": [], "observations": [], "relations": [], "threads": [], "worldUpdates": {}, "customTableOps": [] } ] } 格式输出，且必须覆盖输入 floors 中的每一楼。'
       : '6. 本次为单楼层提取，请按 { "frame": "...", "peerSignals": [], "observations": [], "relations": [], "threads": [], "worldUpdates": {}, "customTableOps": [] } 格式输出。',
   ].join('\n');
 }
 
-function buildObserverUserPrompt({ ledger, batchItems, annotatedText, mvuDeltasByFloor }) {
+function selectRelevantWorldbookEntriesForBatch(worldInfoEntries, annotatedText, ledger, maxChars = 48000) {
+  if (!Array.isArray(worldInfoEntries) || worldInfoEntries.length === 0) return '';
+  const textLower = String(annotatedText || '').toLowerCase();
+  const presentPeerTerms = new Set();
+  const presentIds = Array.isArray(ledger?.worldState?.sceneState?.presentPeers)
+    ? ledger.worldState.sceneState.presentPeers
+    : [];
+  for (const pid of presentIds) {
+    const p = ledger?.peers?.[pid];
+    if (!p) continue;
+    if (p.name && p.name.length >= 2) presentPeerTerms.add(p.name.toLowerCase());
+    for (const a of p.aliases || []) {
+      if (typeof a === 'string' && a.trim().length >= 2) presentPeerTerms.add(a.trim().toLowerCase());
+    }
+  }
+
+  const matched = [];
+  for (const entry of worldInfoEntries) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (entry.disable === true || entry.enabled === false) continue;
+    const rawKeys = Array.isArray(entry.key) ? entry.key : (Array.isArray(entry.keys) ? entry.keys : []);
+    const cleanKeys = rawKeys.map(k => String(k || '').trim()).filter(Boolean);
+    const title = String(entry.comment || entry.title || '').trim();
+    const body = String(entry.content || entry.entry || '').trim();
+    if (!body) continue;
+    if (/\[mvu_update\]|<script\b/i.test(title) || (/JSONPatch/i.test(body) && /UpdateVariable/i.test(body))) {
+      continue;
+    }
+
+    const baseTitle = title.replace(/_(?:SFW|NSFW)$/i, '').trim();
+    const probeTerms = [
+      ...cleanKeys.filter(k => k.length >= 2),
+      ...(baseTitle.length >= 2 ? [baseTitle] : []),
+    ];
+    if (probeTerms.length === 0) continue;
+
+    const hitInText = probeTerms.some(t => textLower.includes(t.toLowerCase()));
+    const hitPresent = !hitInText && probeTerms.some(t => presentPeerTerms.has(t.toLowerCase()));
+    if (!hitInText && !hitPresent) continue;
+
+    const keyTag = cleanKeys.length > 0 ? ` (keys: ${cleanKeys.join(', ')})` : '';
+    const formatted = title ? `[${title}]${keyTag}\n${body}` : body;
+    matched.push({ formatted, priority: hitInText ? 1 : 0 });
+  }
+
+  if (matched.length === 0) return '';
+  matched.sort((a, b) => b.priority - a.priority);
+
+  const parts = [];
+  let total = 0;
+  const sep = '\n---\n';
+  for (const m of matched) {
+    const needSep = parts.length > 0 ? sep.length : 0;
+    const rem = maxChars - total - needSep;
+    if (rem <= 0) break;
+    if (m.formatted.length <= rem) {
+      parts.push(m.formatted);
+      total += needSep + m.formatted.length;
+    } else {
+      parts.push(m.formatted.slice(0, rem));
+      break;
+    }
+  }
+  return parts.join(sep);
+}
+
+function buildObserverUserPrompt({ ledger, batchItems, annotatedText, mvuDeltasByFloor, worldInfoEntries = [] }) {
   const knownPeers = Object.values(ledger?.peers || {})
     .filter(p => p && p.status !== 'merged')
     .map(p => ({ id: p.id, name: p.name, aliases: p.aliases || [], tier: p.tier }));
@@ -374,12 +440,15 @@ function buildObserverUserPrompt({ ledger, batchItems, annotatedText, mvuDeltasB
     }
   }
 
+  const matchedWorldbookEntries = selectRelevantWorldbookEntriesForBatch(worldInfoEntries, annotatedText, ledger);
+
   return JSON.stringify({
     floors: batchItems.map(item => item.floor),
     annotatedText,
     knownPeers,
     presentPeers: ledger?.worldState?.sceneState?.presentPeers || [],
     customTableSchemas,
+    ...(matchedWorldbookEntries ? { matchedWorldbookEntries } : {}),
     ...(Object.keys(mvuContext).length > 0 ? { mvuDeltasByFloor: mvuContext } : {}),
   });
 }
@@ -472,6 +541,7 @@ export async function runObserverBatch({
   isBackfill = false,
   batchSize = DEFAULT_OBSERVER_BATCH_SIZE,
   customSystemPrompt = '',
+  worldInfoEntries = [],
   signal,
 } = {}) {
   const result = {
@@ -545,6 +615,7 @@ export async function runObserverBatch({
       batchItems,
       annotatedText,
       mvuDeltasByFloor,
+      worldInfoEntries,
     });
 
     let llmOutcome;
