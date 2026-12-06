@@ -2252,6 +2252,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                 </datalist>
               </div>
               <div class="arc-toolbar" style="margin-top:6px;">
+                <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
+                  <input type="checkbox" id="arc-obs-stream" ${settings.observerApiConfig?.stream === true ? 'checked' : ''}/> 流式传输 SSE（防中转 100s~120s 网关超时；配合普通/假流式模型开启）
+                </label>
                 <button class="arc-btn" id="arc-fetch-obs-models">📥 拉取 Observer /models</button>
                 <button class="arc-btn" id="arc-test-obs-api">🧪 测试 Observer</button>
                 ${fetchedObsModels.length > 0 ? `
@@ -3045,6 +3048,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               baseUrl: backdrop.querySelector('#arc-obs-url')?.value?.trim() || '',
               apiKey: backdrop.querySelector('#arc-obs-key')?.value?.trim() || '',
               model: backdrop.querySelector('#arc-obs-model')?.value?.trim() || '',
+              stream: Boolean(backdrop.querySelector('#arc-obs-stream')?.checked),
             } : {}),
           },
           reflectorApiConfig: {
@@ -3125,7 +3129,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           render();
         });
       });
-      for (const sel of ['#arc-cfg-auto-archive', '#arc-cfg-archive-every', '#arc-cfg-skip-latest', '#arc-cfg-auto-refresh-static', '#arc-cfg-observer-wb-init', '#arc-cfg-reflector-interval', '#arc-cfg-timeout-sec']) {
+      for (const sel of ['#arc-cfg-auto-archive', '#arc-cfg-archive-every', '#arc-cfg-skip-latest', '#arc-cfg-auto-refresh-static', '#arc-cfg-observer-wb-init', '#arc-obs-stream', '#arc-cfg-reflector-interval', '#arc-cfg-timeout-sec']) {
         backdrop.querySelector(sel)?.addEventListener('change', async () => {
           saveOverviewForm();
           await controller.syncWaterlineNow();
