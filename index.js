@@ -1293,11 +1293,19 @@ export function createArcLedgerController({
     if (slot === 'observer' && !settings.observerApiConfig?.useSameAsMain) cfg = settings.observerApiConfig;
     if (slot === 'decision_router') cfg = settings.decisionRouterConfig;
     if (slot === 'embedding_recall') cfg = settings.embeddingRecallConfig;
-    return fetchAvailableModels({
-      baseUrl: cfg?.baseUrl,
-      apiKey: cfg?.apiKey,
-      fetchImpl,
-    });
+    try {
+      return await fetchAvailableModels({
+        baseUrl: cfg?.baseUrl,
+        apiKey: cfg?.apiKey,
+        fetchImpl,
+      });
+    } catch (err) {
+      const msg = err?.message || String(err);
+      if (/Failed to fetch|NetworkError|CORS|TypeError/i.test(msg)) {
+        throw new Error(`${msg}（疑似浏览器 CORS 跨域拦截：建议通道改选「复用酒馆 Connection Profile」走酒馆后端免跨域，或手动输入模型名）`);
+      }
+      throw err;
+    }
   }
 
   async function runHostSelfCheck() {
@@ -1468,6 +1476,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     let schemaProposalDraft = null;
     let schemaWizardStatus = '';
     let hostCheckOutput = '';
+    let fetchedMainModels = [];
+    let mainApiStatusMsg = '';
+    let drStatusMsg = '';
+    let embStatusMsg = '';
 
     const backdrop = document.createElement('div');
     backdrop.id = 'arc-ledger-modal';
@@ -1636,33 +1648,50 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           </div>
 
           <div class="arc-card">
-            <div class="arc-card-title"><span>🔌 模型槽 1：必填副 API（查档 / 观察归档）</span></div>
+            <div class="arc-card-title">
+              <span>🔌 模型槽 1：必填副 API（查档 / 观察归档）</span>
+              <button class="arc-btn primary" id="arc-save-main-key">💾 保存密钥与配置</button>
+            </div>
             <div class="arc-grid-2">
               <label class="arc-field">
                 <span>通道模式</span>
                 <select class="arc-select" id="arc-api-channel">
                   <option value="direct" ${settings.apiConfig.channel === 'direct' ? 'selected' : ''}>独立 OpenAI 兼容直连</option>
-                  <option value="profile" ${settings.apiConfig.channel === 'profile' ? 'selected' : ''}>复用酒馆 Connection Profile</option>
+                  <option value="profile" ${settings.apiConfig.channel === 'profile' ? 'selected' : ''}>复用酒馆 Connection Profile（免跨域推荐）</option>
                 </select>
               </label>
               <label class="arc-field">
-                <span>Model / Profile ID</span>
-                <input class="arc-input" id="arc-api-model" value="${escapeHtml(settings.apiConfig.channel === 'profile' ? settings.apiConfig.profileId : settings.apiConfig.model)}"/>
+                <span>${settings.apiConfig.channel === 'profile' ? 'Connection Profile ID' : 'Model 名称'}</span>
+                <input class="arc-input" id="arc-api-model" list="arc-main-model-datalist" value="${escapeHtml(settings.apiConfig.channel === 'profile' ? settings.apiConfig.profileId : settings.apiConfig.model)}"/>
+                <datalist id="arc-main-model-datalist">
+                  ${settings.apiConfig.channel === 'profile'
+                    ? (ctx?.extensionSettings?.connectionManager?.profiles || []).map(p => `<option value="${escapeHtml(p.id || p.name || '')}">${escapeHtml(p.name || p.id || '')}</option>`).join('')
+                    : fetchedMainModels.map(m => `<option value="${escapeHtml(m)}"></option>`).join('')}
+                </datalist>
               </label>
               <label class="arc-field">
                 <span>Base URL</span>
                 <input class="arc-input" id="arc-api-url" placeholder="https://api.example.com/v1" value="${escapeHtml(settings.apiConfig.baseUrl)}"/>
               </label>
               <label class="arc-field">
-                <span>API Key</span>
-                <input class="arc-input" type="password" id="arc-api-key" value="${escapeHtml(settings.apiConfig.apiKey)}"/>
+                <span>API Key（密钥）</span>
+                <input class="arc-input" type="password" id="arc-api-key" placeholder="sk-..." value="${escapeHtml(settings.apiConfig.apiKey)}"/>
               </label>
             </div>
+            ${fetchedMainModels.length > 0 && settings.apiConfig.channel !== 'profile' ? `
+              <div class="arc-toolbar" style="margin-top:6px;">
+                <span class="arc-muted">已拉取 ${fetchedMainModels.length} 个模型，快速选择：</span>
+                <select class="arc-select" id="arc-fetched-model-pick">
+                  <option value="">-- 选择已拉取的模型 --</option>
+                  ${fetchedMainModels.map(m => `<option value="${escapeHtml(m)}" ${settings.apiConfig.model === m ? 'selected' : ''}>${escapeHtml(m)}</option>`).join('')}
+                </select>
+              </div>
+            ` : ''}
             <div class="arc-toolbar" style="margin-top:8px;">
               <label><input type="checkbox" id="arc-obs-same" ${settings.observerApiConfig.useSameAsMain ? 'checked' : ''}/> 写档 Observer 复用上方主副 API（取消可写查分设）</label>
               <button class="arc-btn" id="arc-fetch-models">📥 拉取 /models</button>
               <button class="arc-btn" id="arc-test-main-api">🧪 测试连接</button>
-              <span id="arc-main-api-msg" class="arc-muted"></span>
+              <span id="arc-main-api-msg" class="arc-muted">${escapeHtml(mainApiStatusMsg)}</span>
             </div>
             ${!settings.observerApiConfig.useSameAsMain ? `
               <div class="arc-grid-3" style="margin-top:8px;">
@@ -1675,7 +1704,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
           <div class="arc-grid-2">
             <div class="arc-card">
-              <div class="arc-card-title"><span>⚡ 模型槽 2（可选）：快速决策路由模型</span></div>
+              <div class="arc-card-title">
+                <span>⚡ 模型槽 2（可选）：快速决策路由模型</span>
+                <button class="arc-btn" id="arc-save-dr-key">💾 保存密钥</button>
+              </div>
               <div class="arc-toolbar">
                 <label><input type="checkbox" id="arc-dr-enabled" ${settings.decisionRouterConfig.enabled ? 'checked' : ''}/> 启用决策路由</label>
                 <label><input type="checkbox" id="arc-dr-strict" ${settings.decisionRouterConfig.strictHaltOnError ? 'checked' : ''}/> 严格报错中断发送</label>
@@ -1691,10 +1723,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                 <input class="arc-input" type="password" id="arc-dr-key" placeholder="API Key" value="${escapeHtml(settings.decisionRouterConfig.apiKey || '')}"/>
                 <button class="arc-btn" id="arc-test-dr">🧪 测试决策槽</button>
               </div>
+              ${drStatusMsg ? `<div class="arc-muted" style="margin-top:6px;">${escapeHtml(drStatusMsg)}</div>` : ''}
             </div>
 
             <div class="arc-card">
-              <div class="arc-card-title"><span>🧲 模型槽 3（可选）：Embedding 向量语义召回</span></div>
+              <div class="arc-card-title">
+                <span>🧲 模型槽 3（可选）：Embedding 向量语义召回</span>
+                <button class="arc-btn" id="arc-save-emb-key">💾 保存密钥</button>
+              </div>
               <div class="arc-toolbar">
                 <label><input type="checkbox" id="arc-emb-enabled" ${settings.embeddingRecallConfig.enabled ? 'checked' : ''}/> 启用向量召回</label>
                 <label><input type="checkbox" id="arc-emb-strict" ${settings.embeddingRecallConfig.strictHaltOnError ? 'checked' : ''}/> 严格报错中断发送</label>
@@ -1710,6 +1746,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                 <input class="arc-input" type="password" id="arc-emb-key" placeholder="API Key" value="${escapeHtml(settings.embeddingRecallConfig.apiKey || '')}"/>
                 <button class="arc-btn" id="arc-test-emb">🧪 测试向量槽</button>
               </div>
+              ${embStatusMsg ? `<div class="arc-muted" style="margin-top:6px;">${escapeHtml(embStatusMsg)}</div>` : ''}
             </div>
           </div>
 
@@ -2062,13 +2099,17 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
 
       // Bind common modal & banner handlers
-      backdrop.querySelector('#arc-close-modal')?.addEventListener('click', () => backdrop.remove());
+      backdrop.querySelector('#arc-close-modal')?.addEventListener('click', () => {
+        if (activeTab === 'overview') saveOverviewForm();
+        backdrop.remove();
+      });
       backdrop.querySelector('#arc-abort-recall')?.addEventListener('click', () => {
         controller.abortCurrentRecall();
         render();
       });
       backdrop.querySelectorAll('.arc-tab-btn').forEach(btn => {
         btn.addEventListener('click', () => {
+          if (activeTab === 'overview') saveOverviewForm();
           activeTab = btn.dataset.tab;
           render();
         });
@@ -2111,9 +2152,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       });
 
       // Tab 1 handlers
-      backdrop.querySelector('#arc-save-all-cfg')?.addEventListener('click', () => {
+      const saveOverviewForm = () => {
+        if (!backdrop.querySelector('#arc-api-url')) return;
         const channel = backdrop.querySelector('#arc-api-channel')?.value || 'direct';
-        const modelOrProfile = backdrop.querySelector('#arc-api-model')?.value || '';
+        const modelOrProfile = backdrop.querySelector('#arc-api-model')?.value?.trim() || '';
         const useSame = Boolean(backdrop.querySelector('#arc-obs-same')?.checked);
         controller.updateSettings({
           enabled: Boolean(backdrop.querySelector('#arc-cfg-enabled')?.checked),
@@ -2153,35 +2195,82 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             apiKey: backdrop.querySelector('#arc-emb-key')?.value?.trim() || '',
           },
         });
+      };
+
+      backdrop.querySelector('#arc-save-all-cfg')?.addEventListener('click', () => {
+        saveOverviewForm();
+        mainApiStatusMsg = '✅ 全部配置与密钥已保存';
         render();
       });
-
-      backdrop.querySelector('#arc-obs-same')?.addEventListener('change', e => {
-        controller.updateSettings({ observerApiConfig: { useSameAsMain: Boolean(e.target.checked) } });
+      backdrop.querySelector('#arc-save-main-key')?.addEventListener('click', () => {
+        saveOverviewForm();
+        mainApiStatusMsg = '✅ 副 API 密钥与配置已保存';
+        render();
+      });
+      backdrop.querySelector('#arc-save-dr-key')?.addEventListener('click', () => {
+        saveOverviewForm();
+        drStatusMsg = '✅ 决策槽密钥与配置已保存';
+        render();
+      });
+      backdrop.querySelector('#arc-save-emb-key')?.addEventListener('click', () => {
+        saveOverviewForm();
+        embStatusMsg = '✅ 向量槽密钥与配置已保存';
+        render();
+      });
+      backdrop.querySelector('#arc-api-channel')?.addEventListener('change', () => {
+        saveOverviewForm();
+        render();
+      });
+      backdrop.querySelector('#arc-obs-same')?.addEventListener('change', () => {
+        saveOverviewForm();
+        render();
+      });
+      backdrop.querySelector('#arc-fetched-model-pick')?.addEventListener('change', e => {
+        if (!e.target.value) return;
+        const inp = backdrop.querySelector('#arc-api-model');
+        if (inp) inp.value = e.target.value;
+        saveOverviewForm();
+        mainApiStatusMsg = `✅ 已选模型: ${e.target.value}`;
         render();
       });
       backdrop.querySelector('#arc-fetch-models')?.addEventListener('click', async () => {
+        saveOverviewForm();
         const msg = backdrop.querySelector('#arc-main-api-msg');
+        if (msg) msg.textContent = '⏳ 正在拉取 /models...';
         try {
           const models = await controller.fetchSlotModels('main');
-          if (msg) msg.textContent = `拉取成功: ${models.slice(0, 6).join(', ')}`;
+          fetchedMainModels = Array.isArray(models) ? models : [];
+          mainApiStatusMsg = fetchedMainModels.length > 0
+            ? `✅ 拉取成功 (${fetchedMainModels.length} 个模型，可在上方下拉选择)`
+            : '⚠️ 返回模型列表为空';
+          render();
         } catch (err) {
-          if (msg) msg.textContent = `拉取失败: ${err.message}`;
+          mainApiStatusMsg = `❌ 拉取失败: ${err.message}`;
+          if (msg) msg.textContent = mainApiStatusMsg;
         }
       });
       backdrop.querySelector('#arc-test-main-api')?.addEventListener('click', async () => {
+        saveOverviewForm();
         const msg = backdrop.querySelector('#arc-main-api-msg');
+        if (msg) msg.textContent = '⏳ 正在测试连接...';
         const res = await controller.testSlotConnection('main');
-        if (msg) msg.textContent = res.ok ? `✅ 连接正常 (${res.latencyMs}ms)` : `❌ 失败: ${res.error}`;
+        mainApiStatusMsg = res.ok ? `✅ 连接正常 (${res.latencyMs}ms)` : `❌ 失败: ${res.error}`;
+        if (msg) msg.textContent = mainApiStatusMsg;
       });
       backdrop.querySelector('#arc-test-dr')?.addEventListener('click', async () => {
+        saveOverviewForm();
+        drStatusMsg = '⏳ 正在测试决策槽...';
+        render();
         const res = await controller.testSlotConnection('decision_router');
-        alert(res.ok ? `决策槽正常 (${res.latencyMs}ms)` : `决策槽失败: ${res.error?.message || res.error || '未知错误'}`);
+        drStatusMsg = res.ok ? `✅ 决策槽正常 (${res.latencyMs}ms)` : `❌ 决策槽失败: ${res.error?.message || res.error || '未知错误'}`;
         render();
       });
       backdrop.querySelector('#arc-test-emb')?.addEventListener('click', async () => {
+        saveOverviewForm();
+        embStatusMsg = '⏳ 正在测试向量槽...';
+        render();
         const res = await controller.testSlotConnection('embedding_recall');
-        alert(res.ok ? `向量槽正常 (${res.latencyMs}ms)` : `向量槽失败: ${res.error?.message || res.error || '未知错误'}`);
+        embStatusMsg = res.ok ? `✅ 向量槽正常 (${res.latencyMs}ms)` : `❌ 向量槽失败: ${res.error?.message || res.error || '未知错误'}`;
         render();
       });
       backdrop.querySelector('#arc-run-backfill')?.addEventListener('click', async () => {
