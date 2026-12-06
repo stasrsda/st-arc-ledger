@@ -521,7 +521,7 @@ export async function callSecondaryLLM({
               { role: 'system', content: systemPrompt },
               { role: 'user', content: userPrompt },
             ],
-            apiConfig.maxTokens || 1600,
+            apiConfig.maxTokens || (role === 'retriever' ? 4096 : 8192),
             profileOpts,
           ),
           timeoutCtrl.signal,
@@ -539,7 +539,7 @@ export async function callSecondaryLLM({
         const requestBody = {
           model: apiConfig.model || 'gpt-4o-mini',
           temperature: role === 'retriever' ? 0.1 : 0.2,
-          max_tokens: apiConfig.maxTokens || (role === 'retriever' ? 500 : 1800),
+          max_tokens: apiConfig.maxTokens || (role === 'retriever' ? 4096 : 8192),
           messages: [
             { role: 'system', content: systemPrompt },
             { role: 'user', content: userPrompt },

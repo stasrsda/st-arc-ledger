@@ -265,7 +265,8 @@ export async function proposeCardSchemas({
 2. 严禁重复追踪已在 skippedMvuFields 中列出的 MVU 变量字段！若某数值已由 MVU 管理，不要再为它建表或建列。
 3. 每张表必须拥有唯一 ASCII 标识 tableId（严格匹配 /^tbl_[a-zA-Z0-9_-]+$/）、非空 columns[]，以及存在于 columns[].key 中的 primaryKey。
 4. 可按需在 disableBuiltins 中列出本卡不需要的内置模块（如 "items" / "factions" / "locations"）。
-5. 可按需在 initialSeeds 中提供角色卡与世界书明确已存在的初始 peers、locations、factions。`;
+5. 可按需在 initialSeeds 中提供最核心的初始 peers、locations、factions（每类最多 6 条，保持精简，切勿把整本世界书全部抄进 JSON）。
+6. 严格控制整体输出简洁紧凑（建议 1~4 张高质量专用表），确保 JSON 完整闭合。`;
 
   const userPrompt = JSON.stringify({
     characterCard: cardDigest,
@@ -311,7 +312,15 @@ export async function proposeCardSchemas({
     throw new Error(`LLM safety refusal during schema bootstrap (${refusal.matchedPattern})`);
   }
 
-  const parsed = parseRobustJson(choice.content);
+  let parsed;
+  try {
+    parsed = parseRobustJson(choice.content);
+  } catch (err) {
+    if (choice.finishReason === 'length') {
+      throw new Error(`模型输出达到 max_tokens 上限被截断 (${err.message})`);
+    }
+    throw err;
+  }
   const tables = normalizeTableList(parsed.tables, 'ai_bootstrap');
   const disableBuiltins = dedupeStrings(parsed.disableBuiltins ?? parsed.disabledBuiltins ?? []);
 
