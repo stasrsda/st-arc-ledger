@@ -76,7 +76,7 @@ function createDefaultSettingsV2() {
     budgetPreset: 'standard', // 'light' | 'standard' | 'deep_sandbox' | 'custom'
     customBudgetTokens: 18000,
     injectionDepth: 1,
-    reflectorInterval: 6,
+    reflectorInterval: 0,
     recentWindow: 12,
     autoArchiveEnabled: true,
     archiveEveryNFloors: 1,
@@ -663,7 +663,7 @@ export function createArcLedgerController({
     if (eligiblePending.length < archiveEveryNFloors) {
       return null;
     }
-    const batchLimit = Math.max(6, archiveEveryNFloors);
+    const batchLimit = Math.max(20, archiveEveryNFloors);
     return scheduleAsyncObserver({
       ledger: activeLedger,
       chatSnapshot: activeChat.slice(),
@@ -712,7 +712,7 @@ export function createArcLedgerController({
         }
 
         const rawReflInterval = Number(settings.reflectorInterval);
-        const interval = Number.isFinite(rawReflInterval) ? rawReflInterval : 6;
+        const interval = Number.isFinite(rawReflInterval) ? rawReflInterval : 0;
         const lastRefl = Number.isInteger(ledger.lastReflectorFloor) ? ledger.lastReflectorFloor : -1;
         if (
           interval > 0 &&
@@ -1058,7 +1058,7 @@ export function createArcLedgerController({
     emitStatusChange();
   }
 
-  async function runBackfill({ batchSize = 6 } = {}) {
+  async function runBackfill({ batchSize = 20 } = {}) {
     const ctx = getContext();
     if (!ctx || ctx.groupId || !activeLedger) return { processedFloors: [], skippedBySafety: [], errors: [] };
     const writeApiCfg = getEffectiveApiConfig('write');
@@ -1092,7 +1092,7 @@ export function createArcLedgerController({
     const { decisionRouter, embeddingRecall } = buildEnhancementSlots();
     const settings = getSettings();
     const rawReflInterval = Number(settings.reflectorInterval);
-    const reflectorInterval = Number.isFinite(rawReflInterval) ? rawReflInterval : 6;
+    const reflectorInterval = Number.isFinite(rawReflInterval) ? rawReflInterval : 0;
 
     try {
       for (let i = 0; i < allPending.length; i += Math.max(1, batchSize)) {
@@ -1953,6 +1953,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                 <div><input type="checkbox" id="arc-cfg-skip-latest" ${settings.skipLatestFloor !== false ? 'checked' : ''}/> 跳过最新楼（方便随便 Swipe 刷卡）</div>
               </label>
             </div>
+            <div class="arc-toolbar" style="margin-bottom:8px;">
+              <label class="arc-field" style="flex-direction:row;align-items:center;gap:8px;">
+                <span>周期反思 Reflector 间隔（0 = 关闭，确保每次填表仅 1 次副 API 请求）</span>
+                <input class="arc-input" type="number" id="arc-cfg-reflector-interval" min="0" max="100" style="width:76px;" value="${escapeHtml(Number.isFinite(Number(settings.reflectorInterval)) ? Math.max(0, Number(settings.reflectorInterval)) : 0)}"/>
+              </label>
+            </div>
             <div class="arc-toolbar">
               <button class="arc-btn primary" id="arc-save-all-cfg">💾 保存全部配置</button>
               <button class="arc-btn" id="arc-run-backfill" ${status.backfillRunning ? 'disabled' : ''}>▶️ 手动补档 (${status.pendingFloors.length} 待归档)</button>
@@ -2469,6 +2475,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           autoArchiveEnabled: Boolean(backdrop.querySelector('#arc-cfg-auto-archive')?.checked),
           archiveEveryNFloors: Math.max(1, Math.min(50, Math.floor(Number(backdrop.querySelector('#arc-cfg-archive-every')?.value) || 1))),
           skipLatestFloor: Boolean(backdrop.querySelector('#arc-cfg-skip-latest')?.checked),
+          reflectorInterval: Math.max(0, Math.min(100, Math.floor(Number(backdrop.querySelector('#arc-cfg-reflector-interval')?.value) || 0))),
           apiConfig: {
             channel,
             baseUrl: backdrop.querySelector('#arc-api-url')?.value?.trim() || '',
@@ -2508,7 +2515,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         mainApiStatusMsg = '✅ 全部配置与密钥已保存';
         render();
       });
-      for (const sel of ['#arc-cfg-auto-archive', '#arc-cfg-archive-every', '#arc-cfg-skip-latest']) {
+      for (const sel of ['#arc-cfg-auto-archive', '#arc-cfg-archive-every', '#arc-cfg-skip-latest', '#arc-cfg-reflector-interval']) {
         backdrop.querySelector(sel)?.addEventListener('change', async () => {
           saveOverviewForm();
           await controller.syncWaterlineNow();
@@ -2658,7 +2665,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         render();
       });
       backdrop.querySelector('#arc-run-backfill')?.addEventListener('click', async () => {
-        await controller.runBackfill({ batchSize: 6 });
+        await controller.runBackfill({ batchSize: 20 });
         render();
       });
       backdrop.querySelector('#arc-toggle-pause')?.addEventListener('click', () => {
