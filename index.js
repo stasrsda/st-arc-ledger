@@ -1,467 +1,1210 @@
 /**
- * ArcLedger SillyTavern Native Third-Party Extension Entry (v0.5.2-demo)
- * Directly importable in SillyTavern (`public/scripts/extensions/third-party/st-arc-ledger/`).
- * Zero external Python server required. Zero mandatory TavernHelper dependency.
+ * ArcLedger v2 SillyTavern Native Third-Party Extension Entry
+ *
+ * Pure Vanilla ES Module (zero build step, zero npm dependencies).
+ * Direct drop-in to SillyTavern `scripts/extensions/third-party/st-arc-ledger/`.
+ * All browser DOM code is guarded so `createArcLedgerController` imports cleanly in Node.js tests.
  */
 
+import { cleanChatRange, loadNativeRegexEngine } from './src/regex-cleaner.js';
+import { createStorageAdapter } from './src/storage-adapter.js';
 import {
-  createEmptyLedgerStore,
-  buildVisiblePath,
-  foldState,
-  collectIssuedIds,
-  remapOpIdsForUniqueness,
-  PRESET_TABLE_TEMPLATES,
-} from './src/fold-engine.js';
-import { compileMemoryPrompts, computeAdaptiveBudget } from './src/compiler.js';
-import {
-  runBootstrapAgent,
-  runArchivistAgent,
-  runRetrieverAgent,
-  evaluateMemoryProbes,
-} from './src/llm-agents.js';
+  createEmptyLedger,
+  getEligibleArchiveFloor,
+  syncWaterlineWithChat,
+  truncateFromFloor,
+  restoreLastDeleteUndo,
+  setEntityFieldLock,
+  mergePeerAliases,
+  upsertCustomTableSchema,
+  deleteCustomTableSchema,
+  upsertCustomTableRow,
+} from './src/ledger-store.js';
 import { detectMVUEnvironment, computeMvuDeltas } from './src/mvu-bridge.js';
-import { runMaintenancePass } from './src/maintenance.js';
-import { generateShortUid, computeFingerprint } from './src/message-key.js';
+import { callSecondaryLLM, fetchAvailableModels } from './src/llm-agents.js';
+import {
+  proposeCardSchemas,
+  applySchemaProposal,
+  exportTableTemplates,
+  importTableTemplates,
+} from './src/schema-bootstrap.js';
+import { runObserverBatch, runDialecticReflector } from './src/write-agents.js';
+import {
+  BUDGET_PRESETS,
+  getOrRefreshStaticPrefix,
+  compileDynamicInjection,
+} from './src/compiler.js';
+import { createReadTools } from './src/read-tools.js';
+import { shouldRunSubagent, runMemorySubagent } from './src/subagent-runner.js';
+import { syncNativeMainTools, unregisterAllNativeTools } from './src/native-tools-bridge.js';
+import {
+  DEFAULT_DECISION_ROUTER_CONFIG,
+  createDecisionRouter,
+} from './src/decision-router.js';
+import {
+  DEFAULT_EMBEDDING_RECALL_CONFIG,
+  createEmbeddingRecall,
+} from './src/embedding-recall.js';
+import { generateShortUid } from './src/message-key.js';
 
-const MODULE_KEY = 'arcLedger';
-const STATIC_PROMPT_KEY = 'arc_ledger_static';
-const DYNAMIC_PROMPT_KEY = 'arc_ledger_dynamic';
+export const SETTINGS_KEY_V2 = 'arcLedgerV2';
+export const LEGACY_SETTINGS_KEY = 'arcLedger';
+export const STATIC_PROMPT_KEY = 'arc_ledger_static';
+export const DYNAMIC_PROMPT_KEY = 'arc_ledger_dynamic';
+export const SLEEP_REASON_GROUP_CHAT = 'group_chat_unsupported_v2';
 
-const DEFAULT_GLOBAL_SETTINGS = {
-  enabled: true,
-  retrieverApi: {
-    channel: 'direct', // 'direct' | 'profile'
-    baseUrl: '',
-    apiKey: '',
-    model: 'gpt-4o-mini',
-    profileId: '',
-    timeoutMs: 20000,
-  },
-  archivistApi: {
-    useSameAsRetriever: true,
-    channel: 'direct',
-    baseUrl: '',
-    apiKey: '',
-    model: 'gpt-4o-mini',
-    profileId: '',
-    timeoutMs: 30000,
-  },
-  injectionDepth: 1, // @D1
-  customTokenBudget: 0, // 0 = auto adaptive (6% of context)
-  mvuDedup: true,
-};
+const MAX_TRACE_ENTRIES = 60;
+const MAX_VISIBLE_ERRORS = 40;
 
-let runtimeStatus = { state: 'idle', label: '空闲', activeController: null };
-let lastRetrievalSnapshot = null;
-let lastCompiledSnapshot = { staticPrompt: '', dynamicPrompt: '', totalTokens: 0, budget: 1800 };
-let lastGroupTurnCache = { chatId: null, userBranchUid: null, retrieval: null };
-const inFlightArchiveUids = new Set();
-const archivistControllers = new Set();
-const pendingArchivistPromises = new Set();
+function cloneObj(val) {
+  if (typeof globalThis.structuredClone === 'function') {
+    return globalThis.structuredClone(val);
+  }
+  return JSON.parse(JSON.stringify(val));
+}
+
+function createDefaultSettingsV2() {
+  return {
+    schemaVersion: 2,
+    enabled: true,
+    readMode: 'hybrid_subagent', // 'pure_wide_prefix' | 'hybrid_subagent' | 'native_main_tools'
+    nativeFallbackMode: 'hybrid_subagent', // 'hybrid_subagent' | 'pure_wide_prefix'
+    subagentGateMode: 'auto', // 'auto' | 'always' | 'manual'
+    budgetPreset: 'standard', // 'light' | 'standard' | 'deep_sandbox' | 'custom'
+    customBudgetTokens: 18000,
+    injectionDepth: 1,
+    reflectorInterval: 6,
+    recentWindow: 12,
+    useNativeRegex: true,
+    customRegexPatterns: [],
+    mvuDedup: true,
+    apiConfig: {
+      channel: 'direct', // 'direct' | 'profile'
+      baseUrl: '',
+      apiKey: '',
+      model: 'gpt-4o-mini',
+      profileId: '',
+      timeoutMs: 25000,
+    },
+    observerApiConfig: {
+      useSameAsMain: true,
+      channel: 'direct',
+      baseUrl: '',
+      apiKey: '',
+      model: 'gpt-4o-mini',
+      profileId: '',
+      timeoutMs: 30000,
+    },
+    decisionRouterConfig: {
+      ...DEFAULT_DECISION_ROUTER_CONFIG,
+    },
+    embeddingRecallConfig: {
+      ...DEFAULT_EMBEDDING_RECALL_CONFIG,
+    },
+  };
+}
+
+function migrateLegacySettingsInto(target, legacy) {
+  if (!legacy || typeof legacy !== 'object') return target;
+  if (typeof legacy.enabled === 'boolean') target.enabled = legacy.enabled;
+  if (typeof legacy.injectionDepth === 'number') target.injectionDepth = legacy.injectionDepth;
+  if (typeof legacy.mvuDedup === 'boolean') target.mvuDedup = legacy.mvuDedup;
+
+  const srcApi =
+    (legacy.retrieverApi && typeof legacy.retrieverApi === 'object' ? legacy.retrieverApi : null) ||
+    (legacy.apiConfig && typeof legacy.apiConfig === 'object' ? legacy.apiConfig : null) ||
+    legacy;
+
+  if (typeof srcApi.baseUrl === 'string') target.apiConfig.baseUrl = srcApi.baseUrl;
+  if (typeof srcApi.apiKey === 'string') target.apiConfig.apiKey = srcApi.apiKey;
+  if (typeof srcApi.model === 'string' && srcApi.model) target.apiConfig.model = srcApi.model;
+  if (typeof srcApi.profileId === 'string') target.apiConfig.profileId = srcApi.profileId;
+  const legacyMode = srcApi.channel || srcApi.mode;
+  if (legacyMode === 'direct' || legacyMode === 'profile') {
+    target.apiConfig.channel = legacyMode;
+  }
+
+  if (legacy.archivistApi && typeof legacy.archivistApi === 'object') {
+    const arch = legacy.archivistApi;
+    target.observerApiConfig.useSameAsMain = arch.useSameAsRetriever !== false;
+    if (typeof arch.baseUrl === 'string') target.observerApiConfig.baseUrl = arch.baseUrl;
+    if (typeof arch.apiKey === 'string') target.observerApiConfig.apiKey = arch.apiKey;
+    if (typeof arch.model === 'string' && arch.model) target.observerApiConfig.model = arch.model;
+    if (typeof arch.profileId === 'string') target.observerApiConfig.profileId = arch.profileId;
+    if (arch.channel === 'direct' || arch.channel === 'profile') {
+      target.observerApiConfig.channel = arch.channel;
+    }
+  }
+  return target;
+}
 
 function isApiConfigured(cfg) {
-  return Boolean(cfg && (cfg.baseUrl || cfg.profileId || typeof cfg.customTransport === 'function'));
+  if (!cfg || typeof cfg !== 'object') return false;
+  if (typeof cfg.customTransport === 'function') return true;
+  if (cfg.channel === 'profile') return Boolean(cfg.profileId);
+  return Boolean(cfg.baseUrl);
 }
 
-function purgeEphemeralMessages(arr) {
-  if (!Array.isArray(arr)) return 0;
-  let removed = 0;
-  for (let i = arr.length - 1; i >= 0; i--) {
-    if (arr[i]?._arcEphemeral) {
-      arr.splice(i, 1);
-      removed++;
-    }
-  }
-  return removed;
-}
-
-function getSTContext() {
-  return globalThis?.SillyTavern?.getContext?.() || null;
-}
-
-function getGlobalSettings() {
-  const ctx = getSTContext();
-  if (!ctx?.extensionSettings) return structuredClone(DEFAULT_GLOBAL_SETTINGS);
-  if (!ctx.extensionSettings[MODULE_KEY]) {
-    ctx.extensionSettings[MODULE_KEY] = structuredClone(DEFAULT_GLOBAL_SETTINGS);
-  }
-  return ctx.extensionSettings[MODULE_KEY];
-}
-
-function saveGlobalSettings() {
-  const ctx = getSTContext();
-  ctx?.saveSettingsDebounced?.();
-}
-
-function getChatStore() {
-  const ctx = getSTContext();
-  if (!ctx?.chatMetadata) return createEmptyLedgerStore();
-  if (!ctx.chatMetadata[MODULE_KEY]) {
-    ctx.chatMetadata[MODULE_KEY] = createEmptyLedgerStore();
-  }
-  return ctx.chatMetadata[MODULE_KEY];
-}
-
-async function persistChatStore() {
-  const ctx = getSTContext();
-  if (typeof ctx?.saveMetadata === 'function') {
-    await ctx.saveMetadata();
-  } else {
-    ctx?.saveMetadataDebounced?.();
-  }
-}
-
-function getEffectiveApiConfig(kind = 'retriever') {
-  const gs = getGlobalSettings();
-  if (kind === 'archivist' && !gs.archivistApi?.useSameAsRetriever) {
-    return gs.archivistApi;
-  }
-  return gs.retrieverApi;
-}
-
-function updateTopbarBadge(state, label) {
-  runtimeStatus.state = state;
-  runtimeStatus.label = label;
-  if (typeof document === 'undefined') return;
-  const el = document.getElementById('arc-ledger-topbar-badge');
-  if (!el) return;
-  el.className = state === 'busy' ? 'busy' : state === 'error' ? 'error' : '';
-  const textSpan = el.querySelector('.arc-badge-text');
-  if (textSpan) textSpan.textContent = `弧光账本 · ${label}`;
-}
-
-function injectCompiledPromptsIntoST(compiled, depth = 1) {
-  const ctx = getSTContext();
-  if (typeof ctx?.setExtensionPrompt !== 'function') return false;
-  // IN_PROMPT = 0, IN_CHAT = 1; SYSTEM role = 0
-  ctx.setExtensionPrompt(STATIC_PROMPT_KEY, compiled.staticPrompt || '', 0, 0, false, 0);
-  ctx.setExtensionPrompt(DYNAMIC_PROMPT_KEY, compiled.dynamicPrompt || '', 1, depth, false, 0);
-  return true;
-}
-
-/**
- * Re-folds derived state immediately on chat change / swipe / delete / edit and refreshes static prompt.
- */
-async function refreshDerivedStateAndPrompt() {
-  const ctx = getSTContext();
-  if (!ctx) return null;
-  const gs = getGlobalSettings();
-  if (!gs.enabled) {
-    injectCompiledPromptsIntoST({ staticPrompt: '', dynamicPrompt: '' }, gs.injectionDepth);
-    return null;
-  }
-
-  const store = getChatStore();
-  const mvuEnv = await detectMVUEnvironment({
-    chat: ctx.chat,
-    chatMetadata: ctx.chatMetadata,
-  });
-  const visiblePath = buildVisiblePath(ctx.chat || []);
-  const derived = foldState(visiblePath, store, {
-    overrideMvuStatData: mvuEnv.statData,
-  });
-
-  const budget = computeAdaptiveBudget(ctx.maxContext || 32000, gs.customTokenBudget);
-  const compiled = compileMemoryPrompts({
-    state: derived,
-    retrieval: lastRetrievalSnapshot,
-    store,
-    tokenBudget: budget,
-    isMvuMode: mvuEnv.detected,
-    mvuDedup: gs.mvuDedup,
-    mutateHabitCooldown: false,
-  });
-
-  lastCompiledSnapshot = compiled;
-  injectCompiledPromptsIntoST(compiled, gs.injectionDepth);
-  return { derived, mvuEnv, visiblePath, store };
-}
-
-/**
- * Background Async Archivist Pipeline (runs in parallel while Main LLM streams its reply!)
- * Protected by per-branch in-flight lock, AbortController cancellation on chat switch,
- * compact fingerprint storage (no full raw text duplication), and commit-time ID collision remapping.
- */
-function triggerParallelArchivist({ expectedChatId, itemsToArchive, mvuEnv }) {
-  const ctx = getSTContext();
-  if (!ctx || !itemsToArchive || itemsToArchive.length === 0) return Promise.resolve(null);
-
-  const apiConfig = getEffectiveApiConfig('archivist');
-  if (!isApiConfigured(apiConfig)) return Promise.resolve(null);
-
-  const freshItems = itemsToArchive.filter(it => !inFlightArchiveUids.has(it.branchUid));
-  if (freshItems.length === 0) return Promise.resolve(null);
-  for (const it of freshItems) inFlightArchiveUids.add(it.branchUid);
-
-  const archCtrl = new AbortController();
-  archivistControllers.add(archCtrl);
-  const raceGuard = () => getSTContext()?.chatId === expectedChatId && !archCtrl.signal.aborted;
-
-  const taskPromise = (async () => {
-    try {
-      const storeSnapshot = getChatStore();
-      const visiblePath = buildVisiblePath(ctx.chat || []);
-      const derived = foldState(visiblePath, storeSnapshot, { overrideMvuStatData: mvuEnv?.statData });
-
-      const mvuSnapshots = visiblePath.filter(p => p.mvuStatData).map(p => p.mvuStatData);
-      const mvuDeltas =
-        mvuSnapshots.length >= 2
-          ? computeMvuDeltas(mvuSnapshots[mvuSnapshots.length - 2], mvuSnapshots[mvuSnapshots.length - 1])
-          : [];
-
-      const nextSeq = collectIssuedIds(storeSnapshot).size + 1;
-      const rawOp = await runArchivistAgent({
-        itemsToExtract: freshItems,
-        state: derived,
-        store: storeSnapshot,
-        mvuDeltas,
-        nextEventSeq: nextSeq,
-        apiConfig,
-        signal: archCtrl.signal,
-        raceGuard,
-      });
-
-      if (!raceGuard() || !rawOp) return null;
-
-      // Re-fetch live store AFTER async return and remap IDs against latest committed IDs (prevents parallel ID clash!)
-      const liveCtx = getSTContext();
-      if (!liveCtx || liveCtx.chatId !== expectedChatId) return null;
-      const commitStore = getChatStore();
-      remapOpIdsForUniqueness(rawOp, collectIssuedIds(commitStore));
-
-      // Map cited verbatim quotes per branchUid so quote-anchored edit invalidation works across batch members
-      const quotesByBranch = new Map();
-      for (const evt of rawOp.new_events || []) {
-        for (const q of evt.quotes || []) {
-          if (q?.verified && q.branchUid && q.text) {
-            if (!quotesByBranch.has(q.branchUid)) quotesByBranch.set(q.branchUid, []);
-            quotesByBranch.get(q.branchUid).push(q.text);
-          }
-        }
-      }
-
-      const anchorItem = freshItems[freshItems.length - 1];
-      for (const item of freshItems) {
-        const baseFp = computeFingerprint(item.cleanText);
-        const citedQuotes = quotesByBranch.get(item.branchUid) || [];
-        if (item.branchUid === anchorItem.branchUid) {
-          commitStore.ops[item.branchUid] = {
-            ...rawOp,
-            createdAt: Date.now(),
-            baseFp,
-            ...(citedQuotes.length ? { citedQuotes } : {}),
-          };
-        } else {
-          commitStore.ops[item.branchUid] = {
-            createdAt: Date.now(),
-            baseFp,
-            ...(citedQuotes.length ? { citedQuotes } : {}),
-            mergedInto: anchorItem.branchUid,
-          };
-        }
-      }
-
-      await persistChatStore();
-
-      const updatedPath = buildVisiblePath(liveCtx.chat || []);
-      const updatedDerived = foldState(updatedPath, commitStore);
-      if (updatedDerived.latestFloor - (commitStore.lastMaintenanceFloor || 0) >= 20) {
-        await runMaintenancePass({
-          chat: liveCtx.chat,
-          visiblePath: updatedPath,
-          state: updatedDerived,
-          store: commitStore,
-          apiConfig,
-          signal: archCtrl.signal,
-          raceGuard,
-        });
-        if (raceGuard()) await persistChatStore();
-      }
-      return rawOp;
-    } catch (err) {
-      if (err?.message !== 'RACE_GUARD_ABORTED' && err?.message !== 'ABORTED_BY_USER') {
-        console.warn('[ArcLedger] Background Archivist skipped/failed:', err.message);
-      }
-      return null;
-    } finally {
-      archivistControllers.delete(archCtrl);
-      for (const it of freshItems) inFlightArchiveUids.delete(it.branchUid);
-    }
-  })();
-
-  pendingArchivistPromises.add(taskPromise);
-  taskPromise.finally(() => pendingArchivistPromises.delete(taskPromise));
-  return taskPromise;
-}
-
-/**
- * SillyTavern Native Generation Interceptor (v0.5.3 "One-Blocking Retriever + Parallel Async Archivist")
- */
-globalThis.arcLedgerGenerateInterceptor = async function (chat, contextSize, abort, type) {
-  const gs = getGlobalSettings();
-  if (!gs.enabled) return;
-
-  const ctx = getSTContext();
-  if (ctx?.chat) purgeEphemeralMessages(ctx.chat);
-
-  // Guard 0: Skip quiet, impersonate, swipe, regenerate, continue — 0ms fast pass!
-  if (type && type !== 'normal') {
-    await refreshDerivedStateAndPrompt();
-    return;
-  }
-
-  if (!ctx || !Array.isArray(chat) || chat.length === 0) return;
-
-  const expectedChatId = ctx.chatId;
-  const store = getChatStore();
-  const ctrl = new AbortController();
-  runtimeStatus.activeController = ctrl;
-  const raceGuard = () => getSTContext()?.chatId === expectedChatId && !ctrl.signal.aborted;
-
-  try {
-    const mvuEnv = await detectMVUEnvironment({ chat: ctx.chat, chatMetadata: ctx.chatMetadata });
-    const visiblePath = buildVisiblePath(ctx.chat);
-
-    // Lazy Turn-1 Bootstrap: ONLY runs AFTER player picks greeting & sends Turn 1 (has user message at index >= 1)
-    const retrieverApiCfg = getEffectiveApiConfig('retriever');
-    const archivistApiCfg = getEffectiveApiConfig('archivist');
-    const hasConfiguredApi = isApiConfigured(retrieverApiCfg);
-    const hasPlayerSentTurn = visiblePath.length >= 2 && visiblePath.some((p, idx) => idx >= 1 && p.isUser);
-
-    if (!store.bootstrapped && hasPlayerSentTurn && isApiConfigured(archivistApiCfg)) {
-      updateTopbarBadge('busy', '首轮建档中...');
-      try {
-        const charObj = ctx.characters?.[ctx.characterId] || {};
-        const openingText = visiblePath[0]?.cleanText || '';
-        const boot = await runBootstrapAgent({
-          charName: ctx.name2 || charObj.name || '角色',
-          userName: ctx.name1 || '玩家',
-          charDescription: charObj.description || '',
-          openingGreeting: openingText,
-          mvuStatData: mvuEnv.statData,
-          store,
-          apiConfig: archivistApiCfg,
-          signal: ctrl.signal,
-          raceGuard,
-        });
-        if (boot?.parsed && raceGuard()) {
-          store.bootstrapOp = boot.parsed;
-          if (boot.parsed.template_id && PRESET_TABLE_TEMPLATES[boot.parsed.template_id]) {
-            const tpl = PRESET_TABLE_TEMPLATES[boot.parsed.template_id];
-            store.stateTableSchema.templateId = tpl.id;
-            store.stateTableSchema.name = tpl.name;
-            store.stateTableSchema.columns = structuredClone(tpl.columns);
-          }
-          if (Array.isArray(boot.parsed.custom_categories)) {
-            for (const cat of boot.parsed.custom_categories) {
-              if (cat && !store.categories.includes(cat)) store.categories.push(cat);
-            }
-          }
-          if (Object.keys(boot.validMvuBind || {}).length > 0) {
-            store.stateTableSchema.mvuBind = boot.validMvuBind;
-          }
-          if (boot.parsed.character_in_scene_bind) {
-            store.stateTableSchema.characterInSceneBind = boot.parsed.character_in_scene_bind;
-          }
-          store.bootstrapped = true;
-          await persistChatStore();
-        }
-      } catch (e) {
-        console.warn('[ArcLedger] Lazy Bootstrap degraded gracefully:', e.message);
-      }
-    }
-
-    if (!raceGuard()) return;
-
-    const derived = foldState(visiblePath, store, { overrideMvuStatData: mvuEnv.statData });
-    const latestMsg = visiblePath[visiblePath.length - 1];
-    const recentSnippet = visiblePath
-      .slice(-5, -1)
-      .map(p => `${p.speaker}: ${p.cleanText}`)
-      .join('\n');
-
-    // Step 1 (Parallel, Non-Blocking!): Kick off Archivist for confirmed prior turns (excluding current user msg)
-    const priorUnextracted = derived.unextractedItems.filter(
-      it => it.branchUid !== latestMsg?.branchUid,
-    );
-    if (priorUnextracted.length > 0 && isApiConfigured(archivistApiCfg)) {
-      triggerParallelArchivist({
-        expectedChatId,
-        itemsToArchive: priorUnextracted.slice(0, 8),
-        mvuEnv,
-      });
-    }
-
-    // Step 2 (Fast Blocking ~1.5-3s, or 0ms if <=40 events): Run Retriever for current turn
-    // Group-chat dedup: if multiple AI characters reply to the exact same latest user message,
-    // reuse the cached retrieval without re-calling Retriever LLM or double-firing habit cooldown.
-    const latestUserItem = [...visiblePath].reverse().find(p => p.isUser) || null;
-    const isSameGroupUserTurn = Boolean(
-      latestUserItem &&
-      lastGroupTurnCache.chatId === expectedChatId &&
-      lastGroupTurnCache.userBranchUid === latestUserItem.branchUid &&
-      lastGroupTurnCache.retrieval,
-    );
-
-    let retrieval;
-    if (isSameGroupUserTurn) {
-      retrieval = lastGroupTurnCache.retrieval;
+function deepMergeSettings(base, patch) {
+  if (!patch || typeof patch !== 'object') return base;
+  const nestedKeys = ['apiConfig', 'observerApiConfig', 'decisionRouterConfig', 'embeddingRecallConfig'];
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === undefined) continue;
+    if (nestedKeys.includes(k) && v && typeof v === 'object' && !Array.isArray(v)) {
+      base[k] = { ...(base[k] || {}), ...v };
     } else {
-      updateTopbarBadge('busy', '唤醒记忆...');
-      retrieval = await runRetrieverAgent({
-        userMessageText: latestUserItem?.cleanText || latestMsg?.cleanText || '',
-        recentChatSnippet: recentSnippet,
-        state: derived,
-        store,
-        apiConfig: hasConfiguredApi ? retrieverApiCfg : null,
-        signal: ctrl.signal,
-        raceGuard,
-      });
-      if (latestUserItem) {
-        lastGroupTurnCache = {
-          chatId: expectedChatId,
-          userBranchUid: latestUserItem.branchUid,
-          retrieval,
-        };
+      base[k] = v;
+    }
+  }
+  return base;
+}
+
+/**
+ * Creates the headless + browser-capable ArcLedger v2 controller.
+ */
+export function createArcLedgerController({
+  getContext = () => globalThis?.SillyTavern?.getContext?.() || null,
+  storageAdapter: injectedStorageAdapter = null,
+  nativeRegex: injectedNativeRegex = null,
+  fetchImpl = undefined,
+} = {}) {
+  const storage =
+    injectedStorageAdapter ||
+    createStorageAdapter({
+      fetchImpl,
+      getRequestHeaders: () => {
+        const ctx = getContext();
+        return typeof ctx?.getRequestHeaders === 'function' ? ctx.getRequestHeaders() : {};
+      },
+    });
+
+  let fallbackSettings = createDefaultSettingsV2();
+  let activeLedger = null;
+  let activeChatId = null;
+  let nativeRegexEngine = injectedNativeRegex || null;
+  let nativeRegexLoaded = Boolean(injectedNativeRegex);
+  let lastMvuStatData = null;
+
+  let currentRecallController = null;
+  const inFlightWriteControllers = new Set();
+  let backfillPaused = false;
+  let backfillRunning = false;
+  let backfillProgress = { processed: 0, total: 0 };
+
+  const traceLog = [];
+  const visibleErrors = [];
+  const statusListeners = new Set();
+
+  const runtimeStatus = {
+    state: 'idle', // 'idle' | 'busy' | 'sleeping' | 'error'
+    label: '就绪',
+    sleeping: false,
+    sleepingReason: null,
+    effectiveReadMode: 'hybrid_subagent',
+    nativeToolsActive: false,
+    nativeToolsFallbackReason: null,
+    dirtyFloors: [],
+    dirtyBannerIgnored: false,
+    pendingFloors: [],
+    hasDeleteUndo: false,
+    conflictState: null, // { localLedger, remoteLedger, ref }
+    backfillPaused: false,
+    backfillRunning: false,
+    backfillProgress: { processed: 0, total: 0 },
+    recallInFlight: false,
+    lastErrorSummary: null,
+  };
+
+  let lastCompiledSnapshot = {
+    staticText: '',
+    dynamicText: '',
+    staticTokens: 0,
+    dynamicTokens: 0,
+    budgetTokens: BUDGET_PRESETS.standard,
+    frozenAtFloor: -1,
+    reusedTurns: 0,
+    effectiveReadMode: 'hybrid_subagent',
+    compiledAt: 0,
+  };
+
+  function emitStatusChange() {
+    for (const fn of statusListeners) {
+      try {
+        fn(getRuntimeStatus());
+      } catch {
+        // ignore UI listener errors
       }
     }
-    lastRetrievalSnapshot = retrieval;
+  }
 
-    // Step 3: Compile within strict token budget and inject!
-    const budget = computeAdaptiveBudget(contextSize || ctx.maxContext || 32000, gs.customTokenBudget);
-    const compiled = compileMemoryPrompts({
-      state: derived,
-      retrieval,
-      store,
-      tokenBudget: budget,
-      isMvuMode: mvuEnv.detected,
-      mvuDedup: gs.mvuDedup,
-      mutateHabitCooldown: !isSameGroupUserTurn,
+  function recordTrace(entry) {
+    traceLog.unshift({
+      id: generateShortUid('tr'),
+      timestamp: new Date().toISOString(),
+      ...entry,
     });
-    lastCompiledSnapshot = compiled;
+    if (traceLog.length > MAX_TRACE_ENTRIES) {
+      traceLog.length = MAX_TRACE_ENTRIES;
+    }
+  }
 
-    const injectedOk = injectCompiledPromptsIntoST(compiled, gs.injectionDepth);
-    // Safe fallback: ONLY insert into `chat` if `chat` is a separate prompt buffer (`chat !== ctx.chat`),
-    // NEVER mutating persistent `ctx.chat` history!
-    if (!injectedOk && compiled.dynamicPrompt && chat !== ctx.chat) {
-      chat.splice(Math.max(0, chat.length - 1), 0, {
-        is_system: true,
-        _arcEphemeral: true,
-        name: 'ArcLedger',
-        mes: `${compiled.staticPrompt}\n${compiled.dynamicPrompt}`.trim(),
+  function recordVisibleError(diag) {
+    if (!diag || typeof diag !== 'object') return;
+    const entry = {
+      id: generateShortUid('err'),
+      timestamp: diag.timestamp || new Date().toISOString(),
+      slot: diag.slot || 'unknown',
+      httpStatus: diag.httpStatus ?? diag.status ?? null,
+      category: diag.category || 'error',
+      message: diag.message || 'Unknown slot error',
+      rawSnippet: diag.rawSnippet || '',
+    };
+    visibleErrors.push(entry);
+    if (visibleErrors.length > MAX_VISIBLE_ERRORS) {
+      visibleErrors.splice(0, visibleErrors.length - MAX_VISIBLE_ERRORS);
+    }
+    runtimeStatus.lastErrorSummary = `[${entry.slot}] ${entry.httpStatus ? `HTTP ${entry.httpStatus} ` : ''}${entry.message}`;
+    emitStatusChange();
+  }
+
+  function getSettings() {
+    const ctx = getContext();
+    if (!ctx?.extensionSettings) {
+      return fallbackSettings;
+    }
+    if (!ctx.extensionSettings[SETTINGS_KEY_V2]) {
+      const defaults = createDefaultSettingsV2();
+      if (ctx.extensionSettings[LEGACY_SETTINGS_KEY]) {
+        migrateLegacySettingsInto(defaults, ctx.extensionSettings[LEGACY_SETTINGS_KEY]);
+      }
+      ctx.extensionSettings[SETTINGS_KEY_V2] = defaults;
+      ctx.saveSettingsDebounced?.();
+    }
+    return ctx.extensionSettings[SETTINGS_KEY_V2];
+  }
+
+  function updateSettings(patch) {
+    const settings = getSettings();
+    deepMergeSettings(settings, patch);
+    const ctx = getContext();
+    ctx?.saveSettingsDebounced?.();
+    emitStatusChange();
+    return settings;
+  }
+
+  function getEffectiveApiConfig(kind = 'read') {
+    const settings = getSettings();
+    const base =
+      kind === 'write' && settings.observerApiConfig && !settings.observerApiConfig.useSameAsMain
+        ? settings.observerApiConfig
+        : settings.apiConfig;
+    return {
+      ...base,
+      ...(fetchImpl ? { fetchImpl } : {}),
+    };
+  }
+
+  function buildEnhancementSlots() {
+    const settings = getSettings();
+    const decisionRouter = createDecisionRouter(settings.decisionRouterConfig || {}, {
+      fetchImpl,
+      onError: diag => recordVisibleError(diag),
+    });
+    const embeddingRecall = createEmbeddingRecall(settings.embeddingRecallConfig || {}, {
+      fetchImpl,
+      onError: diag => recordVisibleError(diag),
+    });
+    return { decisionRouter, embeddingRecall };
+  }
+
+  async function ensureNativeRegex() {
+    if (nativeRegexLoaded) return nativeRegexEngine;
+    nativeRegexLoaded = true;
+    const settings = getSettings();
+    if (!settings.useNativeRegex) return null;
+    try {
+      nativeRegexEngine = await loadNativeRegexEngine();
+    } catch {
+      nativeRegexEngine = null;
+    }
+    return nativeRegexEngine;
+  }
+
+  function buildCleanerOptions() {
+    const settings = getSettings();
+    return {
+      useNativeRegex: Boolean(settings.useNativeRegex),
+      nativeRegex: settings.useNativeRegex ? nativeRegexEngine : null,
+      customPatterns: Array.isArray(settings.customRegexPatterns) ? settings.customRegexPatterns : [],
+    };
+  }
+
+  function clearInjectedPrompts(ctx) {
+    if (typeof ctx?.setExtensionPrompt === 'function') {
+      ctx.setExtensionPrompt(STATIC_PROMPT_KEY, '', 0, 0, false, 0);
+      ctx.setExtensionPrompt(DYNAMIC_PROMPT_KEY, '', 1, 1, false, 0);
+    }
+  }
+
+  function injectPrompts(ctx, staticText, dynamicText, depth = 1) {
+    if (typeof ctx?.setExtensionPrompt !== 'function') return false;
+    ctx.setExtensionPrompt(STATIC_PROMPT_KEY, staticText || '', 0, 0, false, 0);
+    ctx.setExtensionPrompt(DYNAMIC_PROMPT_KEY, dynamicText || '', 1, depth, false, 0);
+    return true;
+  }
+
+  function abortAllInFlightOperations() {
+    if (currentRecallController) {
+      try {
+        currentRecallController.abort();
+      } catch {
+        // ignore
+      }
+      currentRecallController = null;
+      runtimeStatus.recallInFlight = false;
+    }
+    for (const ctrl of Array.from(inFlightWriteControllers)) {
+      try {
+        ctrl.abort();
+      } catch {
+        // ignore
+      }
+    }
+    inFlightWriteControllers.clear();
+  }
+
+  function syncMode3Tools(ctx, ledger) {
+    const settings = getSettings();
+    if (!ctx) return { active: false, registeredNames: [] };
+
+    if (!settings.enabled || ctx.groupId) {
+      unregisterAllNativeTools(ctx);
+      runtimeStatus.nativeToolsActive = false;
+      runtimeStatus.nativeToolsFallbackReason = null;
+      return { active: false, registeredNames: [] };
+    }
+
+    if (settings.readMode !== 'native_main_tools') {
+      unregisterAllNativeTools(ctx);
+      runtimeStatus.nativeToolsActive = false;
+      runtimeStatus.nativeToolsFallbackReason = null;
+      runtimeStatus.effectiveReadMode = settings.readMode;
+      return { active: false, registeredNames: [] };
+    }
+
+    const { decisionRouter, embeddingRecall } = buildEnhancementSlots();
+    const readTools = createReadTools({
+      ledger: ledger || activeLedger || createEmptyLedger(),
+      chat: Array.isArray(ctx.chat) ? ctx.chat : [],
+      nativeRegex: settings.useNativeRegex ? nativeRegexEngine : null,
+      cleanerOptions: buildCleanerOptions(),
+      mvuMirror: ledger?.mvuMirror || null,
+      embeddingRecall,
+      decisionRouter,
+    });
+
+    const syncRes = syncNativeMainTools({
+      ctx,
+      enabled: true,
+      readTools,
+    });
+
+    runtimeStatus.nativeToolsActive = Boolean(syncRes.active);
+    runtimeStatus.nativeToolsFallbackReason = syncRes.active ? null : (syncRes.fallbackReason || null);
+    runtimeStatus.effectiveReadMode = syncRes.active
+      ? 'native_main_tools'
+      : (settings.nativeFallbackMode || 'hybrid_subagent');
+
+    return syncRes;
+  }
+
+  function checkAndApplyGroupSleep(ctx) {
+    if (ctx && ctx.groupId) {
+      runtimeStatus.sleeping = true;
+      runtimeStatus.sleepingReason = SLEEP_REASON_GROUP_CHAT;
+      runtimeStatus.state = 'sleeping';
+      runtimeStatus.label = '群聊休眠 (v2 仅支持单卡)';
+      unregisterAllNativeTools(ctx);
+      clearInjectedPrompts(ctx);
+      emitStatusChange();
+      return true;
+    }
+    runtimeStatus.sleeping = false;
+    runtimeStatus.sleepingReason = null;
+    return false;
+  }
+
+  async function persistLedger(ledger, { immediate = false } = {}) {
+    const ctx = getContext();
+    if (!ctx || !ledger || ctx.groupId) return null;
+    if (ledger !== activeLedger) return null;
+    const ref = await storage.saveLedger(ledger, {
+      chatMetadata: ctx.chatMetadata || null,
+      currentChatId: ctx.chatId,
+      immediate,
+    });
+    if (typeof ctx.saveMetadata === 'function') {
+      await ctx.saveMetadata();
+    } else {
+      ctx.saveMetadataDebounced?.();
+    }
+    return ref;
+  }
+
+  function getStaticCompileOptions(ledger) {
+    const settings = getSettings();
+    const budgetTokens =
+      settings.budgetPreset === 'custom'
+        ? Math.max(1000, Number(settings.customBudgetTokens) || BUDGET_PRESETS.standard)
+        : (BUDGET_PRESETS[settings.budgetPreset] || BUDGET_PRESETS.standard);
+    return {
+      budgetPreset: settings.budgetPreset === 'custom' ? 'standard' : settings.budgetPreset,
+      budgetTokens,
+      recentWindow: Number(settings.recentWindow) || 12,
+      mvuMirror: ledger?.mvuMirror || null,
+    };
+  }
+
+  async function refreshMvuMirror(ctx, ledger) {
+    if (!ctx || !ledger) return null;
+    const mvuEnv = await detectMVUEnvironment({
+      chat: ctx.chat,
+      chatMetadata: ctx.chatMetadata,
+    });
+    const prevStat = lastMvuStatData || ledger.mvuMirror?.statData || null;
+    const currStat = mvuEnv?.statData || null;
+    const deltas = prevStat && currStat ? computeMvuDeltas(prevStat, currStat) : [];
+    lastMvuStatData = currStat ? cloneObj(currStat) : null;
+
+    ledger.mvuMirror = {
+      detected: Boolean(mvuEnv?.detected),
+      source: mvuEnv?.source || 'none',
+      statData: currStat || {},
+      trackedKeys: Array.isArray(mvuEnv?.trackedKeys)
+        ? mvuEnv.trackedKeys
+        : (currStat ? Object.keys(currStat) : []),
+      recentDeltas: deltas,
+      updatedAt: Date.now(),
+    };
+    return ledger.mvuMirror;
+  }
+
+  function scheduleAsyncObserver({ ledger, chatSnapshot, floors, expectedSessionToken, expectedChatId }) {
+    if (!ledger || !Array.isArray(floors) || floors.length === 0) return null;
+    const writeApiCfg = getEffectiveApiConfig('write');
+    if (!isApiConfigured(writeApiCfg)) return null;
+
+    const ctrl = new AbortController();
+    inFlightWriteControllers.add(ctrl);
+    const { decisionRouter } = buildEnhancementSlots();
+    const settings = getSettings();
+
+    const task = (async () => {
+      try {
+        const res = await runObserverBatch({
+          ledger,
+          chat: chatSnapshot,
+          floors,
+          apiConfig: writeApiCfg,
+          nativeRegex: settings.useNativeRegex ? nativeRegexEngine : null,
+          cleanerOptions: buildCleanerOptions(),
+          decisionRouter,
+          expectedSessionToken,
+          isBackfill: false,
+          signal: ctrl.signal,
+        });
+
+        const liveCtx = getContext();
+        if (
+          ctrl.signal.aborted ||
+          ledger !== activeLedger ||
+          ledger.sessionToken !== expectedSessionToken ||
+          (expectedChatId && liveCtx?.chatId !== expectedChatId)
+        ) {
+          return res;
+        }
+
+        const interval = Math.max(1, Number(settings.reflectorInterval) || 6);
+        const lastRefl = Number.isInteger(ledger.lastReflectorFloor) ? ledger.lastReflectorFloor : -1;
+        if (
+          res.processedFloors.length > 0 &&
+          ledger.lastArchivedFloor - lastRefl >= interval
+        ) {
+          const reflRes = await runDialecticReflector({
+            ledger,
+            currentFloor: ledger.lastArchivedFloor,
+            apiConfig: writeApiCfg,
+            decisionRouter,
+            staticBudgetTokens: getStaticCompileOptions(ledger).budgetTokens,
+            expectedSessionToken,
+            signal: ctrl.signal,
+          });
+          if (reflRes?.ran && !ctrl.signal.aborted && ledger === activeLedger && ledger.sessionToken === expectedSessionToken) {
+            ledger.lastReflectorFloor = ledger.lastArchivedFloor;
+            ledger.staticPrefixSnapshot = null; // refresh frozen static prefix on next turn
+          }
+        }
+
+        if (!ctrl.signal.aborted && ledger === activeLedger && ledger.sessionToken === expectedSessionToken) {
+          await persistLedger(ledger, { immediate: false });
+          emitStatusChange();
+        }
+        return res;
+      } catch (err) {
+        if (err?.name !== 'AbortError' && err?.message !== 'ABORTED_BY_USER') {
+          recordTrace({
+            kind: 'observer_error',
+            message: err?.message || String(err),
+          });
+        }
+        return null;
+      } finally {
+        inFlightWriteControllers.delete(ctrl);
+      }
+    })();
+
+    return task;
+  }
+
+  async function onChatChanged() {
+    // Review Focus #2: immediately rotate previous ledger's sessionToken & abort all in-flight writes/recalls
+    if (activeLedger) {
+      activeLedger.sessionToken = generateShortUid('sess');
+    }
+    abortAllInFlightOperations();
+    backfillRunning = false;
+    runtimeStatus.backfillRunning = false;
+    runtimeStatus.dirtyFloors = [];
+    runtimeStatus.dirtyBannerIgnored = false;
+    runtimeStatus.pendingFloors = [];
+    runtimeStatus.conflictState = null;
+    lastMvuStatData = null;
+
+    const ctx = getContext();
+    if (!ctx) {
+      activeLedger = createEmptyLedger();
+      activeChatId = null;
+      return activeLedger;
+    }
+
+    // Ensure settings initialized (and legacy API config migrated on first load)
+    getSettings();
+    activeChatId = ctx.chatId || null;
+
+    if (checkAndApplyGroupSleep(ctx)) {
+      activeLedger = null;
+      return null;
+    }
+
+    await ensureNativeRegex();
+
+    const ref = ctx.chatMetadata?.arc_ledger_ref || null;
+    let loadedLedger = null;
+
+    if (ref && ref.ledgerId) {
+      const cow = storage.resolveBranchCopyOnWrite(ref, ctx.chatId);
+      const loadRes = await storage.loadLedger(ref, ctx.chatId);
+      if (loadRes.status === 'conflict') {
+        runtimeStatus.conflictState = {
+          localLedger: loadRes.localLedger,
+          remoteLedger: loadRes.remoteLedger,
+          ref: loadRes.ref,
+        };
+        // Temporarily show local ledger until user resolves conflict
+        loadedLedger = loadRes.localLedger || loadRes.remoteLedger;
+      } else if (loadRes.status === 'ok' && loadRes.ledger) {
+        loadedLedger = loadRes.ledger;
+        if (cow.branched) {
+          loadedLedger = cloneObj(loadedLedger);
+          loadedLedger.ledgerId = cow.ledgerId;
+          loadedLedger.boundChatId = ctx.chatId || '';
+        }
+      }
+    }
+
+    if (!loadedLedger) {
+      loadedLedger = createEmptyLedger({ boundChatId: ctx.chatId || '' });
+    }
+
+    // Always issue a fresh sessionToken upon entering a chat
+    loadedLedger.sessionToken = generateShortUid('sess');
+    activeLedger = loadedLedger;
+    runtimeStatus.hasDeleteUndo = Boolean(activeLedger.undoBuffer?.snapshot);
+
+    syncMode3Tools(ctx, activeLedger);
+    runtimeStatus.state = 'idle';
+    runtimeStatus.label = '就绪';
+    emitStatusChange();
+    return activeLedger;
+  }
+
+  async function onGenerateInterceptor(chat, contextSize, abort, type) {
+    const ctx = getContext();
+    const settings = getSettings();
+
+    if (!settings.enabled) {
+      if (ctx) {
+        unregisterAllNativeTools(ctx);
+        clearInjectedPrompts(ctx);
+      }
+      runtimeStatus.state = 'idle';
+      runtimeStatus.label = '已关闭';
+      emitStatusChange();
+      return;
+    }
+
+    if (!ctx) return;
+    if (checkAndApplyGroupSleep(ctx)) return;
+
+    if (!activeLedger || (ctx.chatId && activeChatId && ctx.chatId !== activeChatId)) {
+      await onChatChanged();
+      if (runtimeStatus.sleeping) return;
+    }
+    if (!activeLedger) {
+      activeLedger = createEmptyLedger({ boundChatId: ctx.chatId || '' });
+    }
+
+    const activeChat = Array.isArray(ctx.chat) && ctx.chat.length > 0 ? ctx.chat : (Array.isArray(chat) ? chat : []);
+    await ensureNativeRegex();
+
+    const mvuMirror = await refreshMvuMirror(ctx, activeLedger);
+    const cleanedRows = cleanChatRange(activeChat, 0, activeChat.length - 1, buildCleanerOptions());
+    const latestRow = cleanedRows[cleanedRows.length - 1];
+    const latestUserText = latestRow?.text || '';
+
+    // Fast 0ms pass for non-normal generation types (quiet / impersonate / swipe / regenerate / continue)
+    if (type && type !== 'normal') {
+      const staticRes = getOrRefreshStaticPrefix(activeLedger, getStaticCompileOptions(activeLedger));
+      const dynRes = compileDynamicInjection({
+        ledger: activeLedger,
+        latestUserText,
+        currentChatLength: activeChat.length,
+        mode: runtimeStatus.effectiveReadMode || settings.readMode,
+        mvuMirror,
+      });
+      injectPrompts(ctx, staticRes.snapshot.text, dynRes.text, settings.injectionDepth ?? 1);
+      return;
+    }
+
+    // Step 1: Sync waterline against 0 .. chat.length - 2 (strictly skips latest floor chat.length - 1)
+    const water = syncWaterlineWithChat(activeLedger, cleanedRows);
+    runtimeStatus.dirtyFloors = water.dirtyFloors || [];
+    runtimeStatus.pendingFloors = water.pendingFloors || [];
+    if (water.dirtyFloors.length === 0) {
+      runtimeStatus.dirtyBannerIgnored = false;
+    }
+    if (water.truncated) {
+      runtimeStatus.hasDeleteUndo = Boolean(activeLedger.undoBuffer?.snapshot);
+    }
+
+    // Step 2: Schedule non-blocking async Observer on unarchived eligible floors
+    const eligibleMax = getEligibleArchiveFloor(activeChat.length);
+    const eligiblePending = (water.pendingFloors || []).filter(f => f <= eligibleMax);
+    if (eligiblePending.length > 0 && !backfillPaused) {
+      scheduleAsyncObserver({
+        ledger: activeLedger,
+        chatSnapshot: activeChat.slice(),
+        floors: eligiblePending.slice(0, 6),
+        expectedSessionToken: activeLedger.sessionToken,
+        expectedChatId: ctx.chatId,
       });
     }
 
-    updateTopbarBadge('idle', `就绪 (${compiled.totalTokens}t)`);
-  } catch (err) {
-    console.warn('[ArcLedger] Interceptor degraded safely:', err.message);
-    updateTopbarBadge('error', '已降级放行');
-  } finally {
-    runtimeStatus.activeController = null;
-  }
-};
+    // Step 3: Resolve Mode 1 / 2 / 3 & sync native tools
+    syncMode3Tools(ctx, activeLedger);
+    const effectiveMode =
+      settings.readMode === 'native_main_tools'
+        ? runtimeStatus.effectiveReadMode
+        : settings.readMode;
+    runtimeStatus.effectiveReadMode = effectiveMode;
 
-/* ---------------- Visual Workbench Modal & 5-Point Runtime Verifier ---------------- */
+    // Step 4: Frozen Static Prefix (byte-identical between Reflector cycles)
+    const staticOpts = getStaticCompileOptions(activeLedger);
+    const { snapshot } = getOrRefreshStaticPrefix(activeLedger, staticOpts);
+
+    // Step 5: Mode 2 Hybrid Subagent (+ optional Decision Router & Embedding Recall)
+    let subagentBriefing = null;
+    const { decisionRouter, embeddingRecall } = buildEnhancementSlots();
+
+    if (effectiveMode === 'hybrid_subagent') {
+      try {
+        let routerTriggered = false;
+        const gateReasons = [];
+
+        if (decisionRouter.isEnabled() && settings.subagentGateMode === 'auto') {
+          const routingRes = await decisionRouter.evaluateTurnRouting({
+            contextText: latestUserText,
+            candidates: (activeLedger.threads || [])
+              .filter(t => t.status === 'open' || t.status === 'armed')
+              .slice(0, 8)
+              .map(t => ({ id: t.id, text: t.summary || t.context || '' })),
+          });
+          recordTrace({
+            kind: 'decision_router',
+            triggerDeepRecall: Boolean(routingRes?.triggerDeepRecall),
+            sceneChanged: Boolean(routingRes?.sceneChanged),
+            fallback: Boolean(routingRes?.fallback),
+          });
+          if (routingRes?.triggerDeepRecall) {
+            routerTriggered = true;
+            gateReasons.push('decision_router_trigger');
+          }
+        }
+
+        const detGate = shouldRunSubagent({
+          ledger: activeLedger,
+          latestUserText,
+          recentMvuDeltas: mvuMirror?.recentDeltas,
+          forceDeepRecall: routerTriggered,
+          gateMode: settings.subagentGateMode,
+        });
+        if (Array.isArray(detGate.reasons)) {
+          gateReasons.push(...detGate.reasons);
+        }
+
+        const readApiCfg = getEffectiveApiConfig('read');
+        if (detGate.trigger && isApiConfigured(readApiCfg)) {
+          runtimeStatus.state = 'busy';
+          runtimeStatus.label = '子代理查档中...';
+          runtimeStatus.recallInFlight = true;
+          emitStatusChange();
+
+          currentRecallController = new AbortController();
+          const subRes = await runMemorySubagent({
+            ledger: activeLedger,
+            chat: activeChat,
+            latestUserText,
+            apiConfig: readApiCfg,
+            nativeRegex: settings.useNativeRegex ? nativeRegexEngine : null,
+            cleanerOptions: buildCleanerOptions(),
+            mvuMirror,
+            embeddingRecall,
+            decisionRouter,
+            signal: currentRecallController.signal,
+          });
+          currentRecallController = null;
+          runtimeStatus.recallInFlight = false;
+
+          subagentBriefing = subRes;
+          recordTrace({
+            kind: 'subagent_recall',
+            mode: effectiveMode,
+            gateReasons,
+            itemsCount: Array.isArray(subRes?.items) ? subRes.items.length : 0,
+            degradedToSingleShot: Boolean(subRes?.degradedToSingleShot),
+            aborted: Boolean(subRes?.aborted),
+            steps: Array.isArray(subRes?.trace) ? subRes.trace : [],
+          });
+        }
+      } catch (err) {
+        currentRecallController = null;
+        runtimeStatus.recallInFlight = false;
+        const isStrictHalt =
+          err?.code === 'STRICT_SLOT_HALT' ||
+          String(err?.message || '').startsWith('STRICT_SLOT_HALT');
+        if (isStrictHalt) {
+          if (err.diagnostic && !visibleErrors.some(e => e.timestamp === err.diagnostic.timestamp && e.slot === err.diagnostic.slot)) {
+            recordVisibleError(err.diagnostic);
+          }
+          runtimeStatus.state = 'error';
+          runtimeStatus.label = '增强槽严格中断';
+          emitStatusChange();
+          if (typeof abort === 'function') {
+            abort(true);
+          }
+          return;
+        }
+        recordTrace({
+          kind: 'subagent_error',
+          message: err?.message || String(err),
+        });
+      }
+    }
+
+    // Step 6: Compile Volatile @D1 Dynamic Injection & inject via setExtensionPrompt
+    const dynamicRes = compileDynamicInjection({
+      ledger: activeLedger,
+      latestUserText,
+      currentChatLength: activeChat.length,
+      mode: effectiveMode,
+      subagentBriefing,
+      mvuMirror,
+    });
+
+    injectPrompts(ctx, snapshot.text, dynamicRes.text, settings.injectionDepth ?? 1);
+
+    lastCompiledSnapshot = {
+      staticText: snapshot.text || '',
+      dynamicText: dynamicRes.text || '',
+      staticTokens: snapshot.tokenEstimate ?? snapshot.tokenCount ?? 0,
+      dynamicTokens: dynamicRes.tokenEstimate ?? dynamicRes.tokenCount ?? 0,
+      budgetTokens: staticOpts.budgetTokens,
+      frozenAtFloor: snapshot.checkpointFloor ?? snapshot.frozenAtFloor ?? -1,
+      reusedTurns: snapshot.reusedTurns || 0,
+      effectiveReadMode: effectiveMode,
+      compiledAt: Date.now(),
+    };
+
+    runtimeStatus.state = visibleErrors.length > 0 ? 'error' : 'idle';
+    runtimeStatus.label = `就绪 (${lastCompiledSnapshot.staticTokens + lastCompiledSnapshot.dynamicTokens}t)`;
+    emitStatusChange();
+  }
+
+  async function runBackfill({ batchSize = 6 } = {}) {
+    const ctx = getContext();
+    if (!ctx || ctx.groupId || !activeLedger) return { processedFloors: [], skippedBySafety: [], errors: [] };
+    const writeApiCfg = getEffectiveApiConfig('write');
+    if (!isApiConfigured(writeApiCfg)) {
+      return { processedFloors: [], skippedBySafety: [], errors: ['未配置副 API'] };
+    }
+
+    backfillPaused = false;
+    backfillRunning = true;
+    runtimeStatus.backfillPaused = false;
+    runtimeStatus.backfillRunning = true;
+    emitStatusChange();
+
+    const expectedSessionToken = activeLedger.sessionToken;
+    const expectedChatId = ctx.chatId;
+    const ledgerRef = activeLedger;
+    const chatSnapshot = Array.isArray(ctx.chat) ? ctx.chat.slice() : [];
+    const cleanedRows = cleanChatRange(chatSnapshot, 0, chatSnapshot.length - 1, buildCleanerOptions());
+    const water = syncWaterlineWithChat(ledgerRef, cleanedRows);
+    const eligibleMax = getEligibleArchiveFloor(chatSnapshot.length);
+    const allPending = (water.pendingFloors || []).filter(f => f <= eligibleMax);
+
+    backfillProgress = { processed: 0, total: allPending.length };
+    runtimeStatus.backfillProgress = { ...backfillProgress };
+    emitStatusChange();
+
+    const aggregated = { processedFloors: [], skippedBySafety: [], errors: [] };
+    const ctrl = new AbortController();
+    inFlightWriteControllers.add(ctrl);
+    const { decisionRouter } = buildEnhancementSlots();
+    const settings = getSettings();
+
+    try {
+      for (let i = 0; i < allPending.length; i += Math.max(1, batchSize)) {
+        if (backfillPaused || ctrl.signal.aborted) break;
+        if (ledgerRef !== activeLedger || ledgerRef.sessionToken !== expectedSessionToken) break;
+
+        const slice = allPending.slice(i, i + Math.max(1, batchSize));
+        const res = await runObserverBatch({
+          ledger: ledgerRef,
+          chat: chatSnapshot,
+          floors: slice,
+          apiConfig: writeApiCfg,
+          nativeRegex: settings.useNativeRegex ? nativeRegexEngine : null,
+          cleanerOptions: buildCleanerOptions(),
+          decisionRouter,
+          expectedSessionToken,
+          isBackfill: true,
+          signal: ctrl.signal,
+        });
+
+        if (ctrl.signal.aborted || ledgerRef !== activeLedger || ledgerRef.sessionToken !== expectedSessionToken) {
+          break;
+        }
+
+        aggregated.processedFloors.push(...res.processedFloors);
+        aggregated.skippedBySafety.push(...res.skippedBySafety);
+        aggregated.errors.push(...res.errors);
+        backfillProgress.processed += slice.length;
+        runtimeStatus.backfillProgress = { ...backfillProgress };
+        await persistLedger(ledgerRef, { immediate: false });
+        emitStatusChange();
+      }
+    } finally {
+      inFlightWriteControllers.delete(ctrl);
+      backfillRunning = false;
+      runtimeStatus.backfillRunning = false;
+      emitStatusChange();
+    }
+
+    if (
+      aggregated.processedFloors.length > 0 &&
+      ledgerRef === activeLedger &&
+      ledgerRef.sessionToken === expectedSessionToken &&
+      (!expectedChatId || getContext()?.chatId === expectedChatId)
+    ) {
+      ledgerRef.staticPrefixSnapshot = null;
+      await persistLedger(ledgerRef, { immediate: true });
+    }
+    return aggregated;
+  }
+
+  function pauseBackfill() {
+    backfillPaused = true;
+    runtimeStatus.backfillPaused = true;
+    for (const ctrl of Array.from(inFlightWriteControllers)) {
+      try {
+        ctrl.abort();
+      } catch {
+        // ignore
+      }
+    }
+    inFlightWriteControllers.clear();
+    emitStatusChange();
+  }
+
+  function resumeBackfill() {
+    backfillPaused = false;
+    runtimeStatus.backfillPaused = false;
+    emitStatusChange();
+  }
+
+  async function triggerTruncateRefill(floor, { resetLocked = false } = {}) {
+    if (!activeLedger) return null;
+    const cutoff = Math.max(0, Math.floor(Number(floor) || 0));
+    const res = truncateFromFloor(activeLedger, cutoff, { mode: 'refill', resetLocked: Boolean(resetLocked) });
+    activeLedger.staticPrefixSnapshot = null;
+    runtimeStatus.dirtyFloors = runtimeStatus.dirtyFloors.filter(f => f < cutoff);
+    await persistLedger(activeLedger, { immediate: true });
+    emitStatusChange();
+    return res;
+  }
+
+  async function undoLastDeleteTruncate() {
+    if (!activeLedger) return false;
+    const ok = restoreLastDeleteUndo(activeLedger);
+    runtimeStatus.hasDeleteUndo = Boolean(activeLedger.undoBuffer?.snapshot);
+    if (ok) {
+      await persistLedger(activeLedger, { immediate: true });
+    }
+    emitStatusChange();
+    return ok;
+  }
+
+  async function refreshStaticPrefix() {
+    const ctx = getContext();
+    if (!activeLedger) return null;
+    const staticOpts = { ...getStaticCompileOptions(activeLedger), forceRefresh: true };
+    const { snapshot } = getOrRefreshStaticPrefix(activeLedger, staticOpts);
+    lastCompiledSnapshot = {
+      ...lastCompiledSnapshot,
+      staticText: snapshot.text || '',
+      staticTokens: snapshot.tokenEstimate ?? snapshot.tokenCount ?? 0,
+      budgetTokens: staticOpts.budgetTokens,
+      frozenAtFloor: snapshot.checkpointFloor ?? snapshot.frozenAtFloor ?? -1,
+      reusedTurns: snapshot.reusedTurns || 0,
+      compiledAt: Date.now(),
+    };
+    if (ctx && !ctx.groupId) {
+      injectPrompts(ctx, snapshot.text, lastCompiledSnapshot.dynamicText, getSettings().injectionDepth ?? 1);
+      await persistLedger(activeLedger, { immediate: false });
+    }
+    emitStatusChange();
+    return snapshot;
+  }
+
+  async function runCardSchemaBootstrap({ userRequest = '' } = {}) {
+    const ctx = getContext();
+    const charObj = ctx?.characters?.[ctx?.characterId] || {
+      name: ctx?.name2 || '角色',
+      description: '',
+    };
+    const mvuResult = activeLedger?.mvuMirror || (ctx ? await detectMVUEnvironment({ chat: ctx.chat, chatMetadata: ctx.chatMetadata }) : null);
+    const proposal = await proposeCardSchemas({
+      characterCard: charObj,
+      worldInfoEntries: Array.isArray(ctx?.worldInfoEntries) ? ctx.worldInfoEntries : [],
+      mvuResult,
+      userRequest,
+      apiConfig: getEffectiveApiConfig('write'),
+    });
+    return proposal;
+  }
+
+  async function confirmSchemaProposal(proposal, options = {}) {
+    if (!activeLedger) {
+      activeLedger = createEmptyLedger({ boundChatId: getContext()?.chatId || '' });
+    }
+    const res = applySchemaProposal(activeLedger, proposal, options);
+    activeLedger.staticPrefixSnapshot = null;
+    await persistLedger(activeLedger, { immediate: true });
+    emitStatusChange();
+    return res;
+  }
+
+  function abortCurrentRecall() {
+    if (currentRecallController) {
+      try {
+        currentRecallController.abort();
+      } catch {
+        // ignore
+      }
+      currentRecallController = null;
+      runtimeStatus.recallInFlight = false;
+      emitStatusChange();
+      return true;
+    }
+    return false;
+  }
+
+  async function resolveConflict(choice = 'local') {
+    if (!runtimeStatus.conflictState) return false;
+    const chosen = choice === 'remote' ? runtimeStatus.conflictState.remoteLedger : runtimeStatus.conflictState.localLedger;
+    if (!chosen) return false;
+    activeLedger = cloneObj(chosen);
+    activeLedger.sessionToken = generateShortUid('sess');
+    activeLedger.updatedAt = Date.now();
+    runtimeStatus.conflictState = null;
+    await persistLedger(activeLedger, { immediate: true });
+    emitStatusChange();
+    return true;
+  }
+
+  async function purgeLegacyMetadata() {
+    const ctx = getContext();
+    if (!ctx?.chatMetadata) return false;
+    const purged = storage.purgeLegacyM0Metadata(ctx.chatMetadata);
+    if (purged) {
+      if (typeof ctx.saveMetadata === 'function') await ctx.saveMetadata();
+      else ctx.saveMetadataDebounced?.();
+    }
+    return purged;
+  }
+
+  async function testSlotConnection(slot = 'main') {
+    const settings = getSettings();
+    if (slot === 'decision_router') {
+      const { decisionRouter } = buildEnhancementSlots();
+      return decisionRouter.testConnection();
+    }
+    if (slot === 'embedding_recall') {
+      const { embeddingRecall } = buildEnhancementSlots();
+      return embeddingRecall.testConnection();
+    }
+    const cfg = getEffectiveApiConfig(slot === 'observer' ? 'write' : 'read');
+    const t0 = Date.now();
+    try {
+      await callSecondaryLLM({
+        role: 'retriever',
+        systemPrompt: 'Reply with {"ok":true}',
+        userPrompt: 'ping',
+        apiConfig: { ...cfg, maxTokens: 32, maxRetries: 0 },
+      });
+      return { ok: true, latencyMs: Date.now() - t0 };
+    } catch (err) {
+      return { ok: false, latencyMs: Date.now() - t0, error: err?.message || String(err) };
+    }
+  }
+
+  async function fetchSlotModels(slot = 'main') {
+    const settings = getSettings();
+    let cfg = settings.apiConfig;
+    if (slot === 'observer' && !settings.observerApiConfig?.useSameAsMain) cfg = settings.observerApiConfig;
+    if (slot === 'decision_router') cfg = settings.decisionRouterConfig;
+    if (slot === 'embedding_recall') cfg = settings.embeddingRecallConfig;
+    return fetchAvailableModels({
+      baseUrl: cfg?.baseUrl,
+      apiKey: cfg?.apiKey,
+      fetchImpl,
+    });
+  }
+
+  async function runHostSelfCheck() {
+    const ctx = getContext();
+    const checks = [];
+    checks.push(`1. setExtensionPrompt 注入接口: ${typeof ctx?.setExtensionPrompt === 'function' ? '✅ 可用' : '⚠️ 缺失'}`);
+    checks.push(`2. ConnectionManagerRequestService: ${ctx?.ConnectionManagerRequestService ? '✅ 可用' : 'ℹ️ 未启用（可使用独立直连）'}`);
+    checks.push(`3. 原生 Function Calling (Mode 3): ${typeof ctx?.isToolCallingSupported === 'function' && ctx.isToolCallingSupported() && typeof ctx?.registerFunctionTool === 'function' ? '✅ 支持' : '⚠️ 当前未开启（将自动回退 Mode 2/1）'}`);
+    const mvu = ctx ? await detectMVUEnvironment({ chat: ctx.chat, chatMetadata: ctx.chatMetadata }) : { detected: false };
+    checks.push(`4. MVU 环境检测: ${mvu.detected ? `✅ 检测到 (${mvu.source})` : 'ℹ️ 未检测到（纯账本模式）'}`);
+    const t0 = Date.now();
+    let storageOk = false;
+    try {
+      if (activeLedger && ctx && !ctx.groupId) {
+        await persistLedger(activeLedger, { immediate: false });
+        storageOk = true;
+      }
+    } catch {
+      storageOk = false;
+    }
+    checks.push(`5. v2 双写存储耗时: ${storageOk ? `✅ ${Date.now() - t0}ms` : 'ℹ️ 未写入（可能处于休眠或无活跃账本）'}`);
+    return checks.join('\n');
+  }
+
+  function getActiveLedger() {
+    return activeLedger;
+  }
+
+  function getRuntimeStatus() {
+    return {
+      ...runtimeStatus,
+      dirtyFloors: [...runtimeStatus.dirtyFloors],
+      pendingFloors: [...runtimeStatus.pendingFloors],
+      backfillProgress: { ...runtimeStatus.backfillProgress },
+    };
+  }
+
+  function getTraceLog() {
+    return [...traceLog];
+  }
+
+  function getVisibleErrors() {
+    return [...visibleErrors];
+  }
+
+  function clearVisibleErrors() {
+    visibleErrors.length = 0;
+    runtimeStatus.lastErrorSummary = null;
+    if (runtimeStatus.state === 'error') {
+      runtimeStatus.state = 'idle';
+      runtimeStatus.label = '就绪';
+    }
+    emitStatusChange();
+  }
+
+  function dismissDirtyBanner() {
+    runtimeStatus.dirtyBannerIgnored = true;
+    emitStatusChange();
+  }
+
+  function getLastCompiledSnapshot() {
+    return { ...lastCompiledSnapshot };
+  }
+
+  function subscribeStatus(fn) {
+    statusListeners.add(fn);
+    return () => statusListeners.delete(fn);
+  }
+
+  return {
+    getSettings,
+    updateSettings,
+    getActiveLedger,
+    getRuntimeStatus,
+    getTraceLog,
+    getVisibleErrors,
+    clearVisibleErrors,
+    dismissDirtyBanner,
+    getLastCompiledSnapshot,
+    onChatChanged,
+    onGenerateInterceptor,
+    runBackfill,
+    pauseBackfill,
+    resumeBackfill,
+    triggerTruncateRefill,
+    undoLastDeleteTruncate,
+    refreshStaticPrefix,
+    runCardSchemaBootstrap,
+    confirmSchemaProposal,
+    abortCurrentRecall,
+    resolveConflict,
+    purgeLegacyMetadata,
+    saveActiveLedger: persistLedger,
+    testSlotConnection,
+    fetchSlotModels,
+    runHostSelfCheck,
+    subscribeStatus,
+    storageAdapter: storage,
+  };
+}
+
+/* ========================================================================== *
+ * Browser-only SillyTavern Host Mounting & 6-Tab Visual Workbench UI         *
+ * Strictly guarded so Node.js tests import `index.js` cleanly with zero DOM. *
+ * ========================================================================== */
 
 function escapeHtml(s) {
   return String(s ?? '')
@@ -471,634 +1214,1074 @@ function escapeHtml(s) {
     .replace(/"/g, '&quot;');
 }
 
-async function openWorkbenchModal() {
-  document.getElementById('arc-ledger-modal')?.remove();
-  const snap = await refreshDerivedStateAndPrompt();
-  const state = snap?.derived || foldState([], createEmptyLedgerStore());
-  const store = getChatStore();
-  const gs = getGlobalSettings();
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  const controller = createArcLedgerController();
+  window.__arcLedgerController = controller;
 
-  let activeTab = 'preview';
-  let categoryFilter = 'ALL';
-  let searchQuery = '';
+  window.arcLedgerGenerateInterceptor = async function (chat, contextSize, abort, type) {
+    return controller.onGenerateInterceptor(chat, contextSize, abort, type);
+  };
 
-  const backdrop = document.createElement('div');
-  backdrop.id = 'arc-ledger-modal';
-  backdrop.className = 'arc-modal-backdrop';
+  function updateTopbarBadge(status) {
+    const el = document.getElementById('arc-ledger-topbar-badge');
+    if (!el) return;
+    el.className = status.sleeping ? 'sleeping' : (status.state === 'busy' ? 'busy' : (status.state === 'error' ? 'error' : ''));
+    const textSpan = el.querySelector('.arc-badge-text');
+    if (textSpan) {
+      textSpan.textContent = `弧光账本 v2 · ${status.label || '就绪'}`;
+    }
+  }
 
-  const render = () => {
-    const eventsFiltered = (state.events || []).filter(e => {
-      if (categoryFilter !== 'ALL' && e.category !== categoryFilter) return false;
-      if (searchQuery) {
-        const q = searchQuery.toLowerCase();
-        const hay = `${e.id} ${e.summary} ${e.where || ''} ${(e.actors || []).join(' ')}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
+  controller.subscribeStatus(updateTopbarBadge);
 
-    backdrop.innerHTML = `
-      <div class="arc-modal-window">
-        <div class="arc-modal-header">
-          <div class="arc-modal-title">
-            <span>📖 弧光账本 · ArcLedger (v0.5.2 Demo)</span>
-            <span class="arc-tag ok">事件 ${state.events.length}</span>
-            <span class="arc-tag warn">未完线程 ${state.threads.filter(t => t.status === 'open' || t.status === 'armed').length}</span>
-            <span class="arc-tag">注入 ${lastCompiledSnapshot.totalTokens}/${lastCompiledSnapshot.budget}t</span>
-          </div>
-          <div style="display:flex;gap:8px;">
-            ${runtimeStatus.activeController ? `<button class="arc-btn danger" id="arc-abort-now">⏭️ 跳过当前提取</button>` : ''}
-            <button class="arc-btn" id="arc-close-modal">✕ 关闭</button>
-          </div>
-        </div>
-
-        <div class="arc-tabs">
-          <button class="arc-tab-btn ${activeTab === 'preview' ? 'active' : ''}" data-tab="preview">🎭 场记预览与总控</button>
-          <button class="arc-tab-btn ${activeTab === 'events' ? 'active' : ''}" data-tab="events">🔒 定死事件库 (${state.events.length})</button>
-          <button class="arc-tab-btn ${activeTab === 'threads' ? 'active' : ''}" data-tab="threads">🧵 伏笔与心结 (${state.threads.length})</button>
-          <button class="arc-tab-btn ${activeTab === 'chars' ? 'active' : ''}" data-tab="chars">💞 角色情感与默契</button>
-          <button class="arc-tab-btn ${activeTab === 'table' ? 'active' : ''}" data-tab="table">📋 现状硬表与MVU</button>
-          <button class="arc-tab-btn ${activeTab === 'settings' ? 'active' : ''}" data-tab="settings">⚙️ 副API · 备份 · 真机自检</button>
-        </div>
-
-        <div class="arc-modal-body" id="arc-tab-content"></div>
-      </div>
-    `;
-
-    const body = backdrop.querySelector('#arc-tab-content');
-
-    if (activeTab === 'preview') {
-      const lock = store.overrides.previewLock;
-      const diagSummary = lastRetrievalSnapshot
-        ? `上轮检索：选中事件 ${(lastRetrievalSnapshot.events || []).map(e => e.id).join(', ') || '无'} | 线程 ${(lastRetrievalSnapshot.threads || []).map(t => t.id).join(', ') || '无'} | 模式：${lastRetrievalSnapshot.degraded ? '本地降级' : '副API语义检索'}`
-        : '上轮检索：尚无记录';
-      body.innerHTML = `
-        <div class="arc-toolbar">
-          <label><input type="checkbox" id="arc-enable-toggle" ${gs.enabled ? 'checked' : ''}/> 启用弧光账本全自动引擎</label>
-          <label style="margin-left:14px;"><input type="checkbox" id="arc-lock-preview" ${lock.locked ? 'checked' : ''}/> 🔒 锁定下方手动修改的注入内容</label>
-          <button class="arc-btn primary" id="arc-save-preview">💾 保存预览覆写并立即生效</button>
-        </div>
-        <div class="arc-card" style="font-size:12px;color:#94a3b8;">${escapeHtml(diagSummary)}</div>
-        <div class="arc-card">
-          <div style="margin-bottom:6px;font-weight:600;">常驻基石槽 (arc_static)</div>
-          <textarea class="arc-textarea" id="arc-static-ta">${escapeHtml(lock.locked ? lock.staticText : lastCompiledSnapshot.staticPrompt)}</textarea>
-        </div>
-        <div class="arc-card">
-          <div style="margin-bottom:6px;font-weight:600;">近因动态场记槽 (@D${gs.injectionDepth} · arc_dynamic)</div>
-          <textarea class="arc-textarea" id="arc-dynamic-ta">${escapeHtml(lock.locked ? lock.dynamicText : lastCompiledSnapshot.dynamicPrompt)}</textarea>
-        </div>
-      `;
-    } else if (activeTab === 'events') {
-      body.innerHTML = `
-        <div class="arc-toolbar">
-          <select class="arc-select" id="arc-evt-cat">
-            <option value="ALL">全部分类</option>
-            ${store.categories.map(c => `<option value="${escapeHtml(c)}" ${categoryFilter === c ? 'selected' : ''}>${escapeHtml(c)}</option>`).join('')}
-          </select>
-          <input class="arc-input" id="arc-evt-search" placeholder="搜索事件/人物/地点..." value="${escapeHtml(searchQuery)}"/>
-          <button class="arc-btn primary" id="arc-add-evt">＋ 手动补录定死事件</button>
-        </div>
-        <table class="arc-table">
-          <thead><tr><th>ID / 楼层</th><th>分类</th><th>事件事实摘要（点击直接修改）</th><th>知情者 / 状态</th><th>操作</th></tr></thead>
-          <tbody>
-            ${eventsFiltered.map(e => `
-              <tr>
-                <td><strong>${escapeHtml(e.id)}</strong><br/><span class="arc-tag">#${e.floor_hint ?? 0}楼</span></td>
-                <td>${escapeHtml(e.category)}</td>
-                <td>
-                  <input class="arc-input arc-evt-edit" data-id="${escapeHtml(e.id)}" style="width:100%" value="${escapeHtml(e.summary)}"/>
-                  ${(e.quotes || []).map(q => `<div class="arc-quote">「${escapeHtml(q.text)}」</div>`).join('')}
-                </td>
-                <td>
-                  <div style="font-size:12px;color:#94a3b8;">知情: ${escapeHtml((e.known_by || []).join(', ') || '全员')}</div>
-                  ${e.pinned || e.autoPinned ? '<span class="arc-tag ok">📌 常驻</span>' : ''}
-                  ${e.certainty === 'uncertain' ? '<span class="arc-tag warn">⚠️ 存疑隔离</span>' : ''}
-                  ${e.superseded_by ? `<span class="arc-tag warn">已更正->${escapeHtml(e.superseded_by)}</span>` : ''}
-                </td>
-                <td>
-                  <button class="arc-btn arc-pin-evt" data-id="${escapeHtml(e.id)}">${e.pinned ? '取消常驻' : '📌常驻'}</button>
-                  <button class="arc-btn danger arc-del-evt" data-id="${escapeHtml(e.id)}">删除</button>
-                </td>
-              </tr>
-            `).join('') || '<tr><td colspan="5" style="text-align:center;color:#64748b;">暂无事件记录</td></tr>'}
-          </tbody>
-        </table>
-      `;
-    } else if (activeTab === 'threads') {
-      body.innerHTML = `
-        <div class="arc-toolbar">
-          <button class="arc-btn primary" id="arc-add-thread">＋ 亲手埋入新伏笔 / 未完之事</button>
-        </div>
-        <table class="arc-table">
-          <thead><tr><th>ID / 类型</th><th>未完原委 / 心结内容</th><th>预期推进或消解条件</th><th>状态</th><th>导演控制</th></tr></thead>
-          <tbody>
-            ${state.threads.map(t => `
-              <tr>
-                <td><strong>${escapeHtml(t.id)}</strong><br/><span class="arc-tag">${escapeHtml(t.kind)}</span></td>
-                <td><input class="arc-input arc-th-ctx" data-id="${escapeHtml(t.id)}" style="width:100%" value="${escapeHtml(t.context)}"/></td>
-                <td><input class="arc-input arc-th-cond" data-id="${escapeHtml(t.id)}" style="width:100%" value="${escapeHtml(t.resolve_condition || '')}"/></td>
-                <td><span class="arc-tag ${t.status === 'armed' ? 'warn' : t.status === 'resolved' ? 'ok' : ''}">${escapeHtml(t.status)}</span></td>
-                <td>
-                  <button class="arc-btn primary arc-arm-th" data-id="${escapeHtml(t.id)}">${t.status === 'armed' ? '取消推进' : '🎯下轮推进'}</button>
-                  <button class="arc-btn arc-resolve-th" data-id="${escapeHtml(t.id)}">✅完结</button>
-                </td>
-              </tr>
-            `).join('') || '<tr><td colspan="5" style="text-align:center;color:#64748b;">暂无未完伏笔或心结</td></tr>'}
-          </tbody>
-        </table>
-      `;
-    } else if (activeTab === 'chars') {
-      const chars = Object.values(state.characters || {});
-      body.innerHTML = chars.length === 0
-        ? '<div class="arc-card">尚未建档角色（发送第一条消息后将自动引导建档）。</div>'
-        : chars.map(c => `
-          <div class="arc-card">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-              <div>
-                <strong style="font-size:15px;">${escapeHtml(c.name)}</strong>
-                <span class="arc-tag">${escapeHtml((c.aliases || []).join(' / ') || '无别名')}</span>
-                <button class="arc-btn arc-char-scene" data-id="${escapeHtml(c.id)}">${c.in_scene ? '🟢 在场（点击退场）' : '⚪ 退场（点击入场）'}</button>
-              </div>
-            </div>
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
-              <div>表层防御姿态：<input class="arc-input arc-char-mask" data-id="${escapeHtml(c.id)}" style="width:100%" value="${escapeHtml(c.mask)}"/></div>
-              <div>底层真实诉求：<input class="arc-input arc-char-desire" data-id="${escapeHtml(c.id)}" style="width:100%" value="${escapeHtml(c.desire)}"/></div>
-            </div>
-            <div style="margin-bottom:6px;font-size:12px;color:#cbd5e1;">
-              <strong>情感阶段轨迹：</strong>
-              ${(c.stages || []).map(s => `<span class="arc-tag">${escapeHtml(s.label)} (${escapeHtml(s.from_event || '初始')})</span>`).join(' ➔ ') || '初始阶段'}
-            </div>
-            <div style="margin-bottom:6px;font-size:12px;color:#cbd5e1;">
-              <strong>专属相处默契 (${(c.shared_dynamics || []).length}/8)：</strong> ${escapeHtml((c.shared_dynamics || []).join(' ； ') || '待剧情沉淀')}
-            </div>
-            <div style="font-size:12px;color:#94a3b8;">
-              <strong>隐式习惯（需≥2次证据激活）：</strong>
-              ${(c.habits || []).map(h => `[${escapeHtml(h.stimulus)} ➔ ${escapeHtml(h.behavior)} | 证据:${h.evidence?.length || 0}次]`).join(' ； ') || '暂无'}
-            </div>
-          </div>
-        `).join('');
-    } else if (activeTab === 'table') {
-      const cols = state.stateTable?.columns || [];
-      const mvuBind = state.stateTable?.mvuBind || {};
-      body.innerHTML = `
-        <div class="arc-toolbar">
-          <span>当前模板：<strong>${escapeHtml(state.stateTable?.name || '')}</strong></span>
-          <select class="arc-select" id="arc-tpl-switch">
-            ${Object.values(PRESET_TABLE_TEMPLATES).map(t => `<option value="${t.id}" ${store.stateTableSchema?.templateId === t.id ? 'selected' : ''}>切换模板：${t.name}</option>`).join('')}
-          </select>
-        </div>
-        <table class="arc-table">
-          <thead>
-            <tr>
-              ${cols.map(c => `<th>${escapeHtml(c.label)}</th>`).join('')}
-              <th>锁定保护</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${(state.stateTable?.rows || []).map(r => `
-              <tr>
-                ${cols.map(c => {
-                  const cellKey = `${r.id}.${c.key}`;
-                  const boundPath = mvuBind[cellKey];
-                  const isLocked = store.overrides.lockedCells?.[cellKey] !== undefined;
-                  return `<td>
-                    <input class="arc-input arc-cell-edit" data-row="${escapeHtml(r.id)}" data-col="${escapeHtml(c.key)}" style="width:100%" value="${escapeHtml(r.cells?.[c.key] || '')}" ${boundPath ? 'disabled title="由MVU实时只读同步"' : ''}/>
-                    ${boundPath ? `<div style="font-size:11px;color:#818cf8;">MVU: ${escapeHtml(boundPath)}</div>` : ''}
-                    ${isLocked ? '<span class="arc-tag warn">🔒已锁</span>' : ''}
-                  </td>`;
-                }).join('')}
-                <td><button class="arc-btn arc-lock-row" data-row="${escapeHtml(r.id)}">🔒切换行锁</button></td>
-              </tr>
-            `).join('')}
-          </tbody>
-        </table>
-      `;
-    } else if (activeTab === 'settings') {
-      body.innerHTML = `
-        <div class="arc-card">
-          <div style="font-weight:600;margin-bottom:8px;">🔌 副 API 双主通道设置（填好一次即全自动静默运行）</div>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
-            <div>
-              通道模式：
-              <select class="arc-select" id="arc-api-channel" style="width:100%">
-                <option value="direct" ${gs.retrieverApi.channel === 'direct' ? 'selected' : ''}>独立 OpenAI 兼容直连 (推荐，与主API物理隔离)</option>
-                <option value="profile" ${gs.retrieverApi.channel === 'profile' ? 'selected' : ''}>复用酒馆 Connection Profile 连接预设</option>
-              </select>
-            </div>
-            <div>模型名称 / Profile ID：<input class="arc-input" id="arc-api-model" style="width:100%" value="${escapeHtml(gs.retrieverApi.channel === 'profile' ? gs.retrieverApi.profileId : gs.retrieverApi.model)}"/></div>
-            <div>API Base URL (直连模式)：<input class="arc-input" id="arc-api-url" style="width:100%" placeholder="https://api.example.com/v1" value="${escapeHtml(gs.retrieverApi.baseUrl)}"/></div>
-            <div>API Key (直连模式)：<input class="arc-input" type="password" id="arc-api-key" style="width:100%" value="${escapeHtml(gs.retrieverApi.apiKey)}"/></div>
-          </div>
-          <div class="arc-toolbar" style="margin-top:10px;">
-            <button class="arc-btn primary" id="arc-save-api">💾 保存连接配置</button>
-            <button class="arc-btn" id="arc-export-json">📤 导出独立记忆包 (.json)</button>
-            <button class="arc-btn" id="arc-import-json">📥 导入记忆包 (.json)</button>
-            <span id="arc-api-status" style="font-size:12px;color:#94a3b8;"></span>
-          </div>
-        </div>
-        <div class="arc-card">
-          <div style="font-weight:600;margin-bottom:8px;">🧪 规格书第六章：酒馆宿主 5 项底层技术点真机自检</div>
-          <button class="arc-btn primary" id="arc-run-host-check">▶️ 运行真机环境自检</button>
-          <pre id="arc-host-check-out" style="margin-top:8px;font-size:12px;color:#cbd5e1;white-space:pre-wrap;">点击上方按钮检测当前酒馆实例的拦截注入、连接预设、Swipe结构、MVU接口及元数据写入耗时。</pre>
-        </div>
-      `;
+  async function openWorkbenchModal() {
+    document.getElementById('arc-ledger-modal')?.remove();
+    if (!controller.getActiveLedger() && !controller.getRuntimeStatus().sleeping) {
+      await controller.onChatChanged();
     }
 
-    // Bind interactive handlers
-    backdrop.querySelector('#arc-close-modal')?.addEventListener('click', () => backdrop.remove());
-    backdrop.querySelector('#arc-abort-now')?.addEventListener('click', () => {
-      runtimeStatus.activeController?.abort();
-      backdrop.remove();
-    });
-    backdrop.querySelectorAll('.arc-tab-btn').forEach(btn => {
-      btn.addEventListener('click', () => {
-        activeTab = btn.dataset.tab;
-        render();
-      });
-    });
+    let activeTab = 'overview';
+    let obsFloorFilter = '';
+    let obsCatFilter = 'ALL';
+    let obsFrameFilter = 'ALL';
+    let obsKnownFilter = '';
+    let schemaProposalDraft = null;
+    let schemaWizardStatus = '';
+    let hostCheckOutput = '';
 
-    backdrop.querySelector('#arc-save-preview')?.addEventListener('click', async () => {
-      gs.enabled = Boolean(backdrop.querySelector('#arc-enable-toggle')?.checked);
-      const isLocked = Boolean(backdrop.querySelector('#arc-lock-preview')?.checked);
-      store.overrides.previewLock = {
-        locked: isLocked,
-        staticText: backdrop.querySelector('#arc-static-ta')?.value || '',
-        dynamicText: backdrop.querySelector('#arc-dynamic-ta')?.value || '',
-      };
-      saveGlobalSettings();
-      await persistChatStore();
-      await refreshDerivedStateAndPrompt();
-      render();
-    });
+    const backdrop = document.createElement('div');
+    backdrop.id = 'arc-ledger-modal';
+    backdrop.className = 'arc-modal-backdrop';
 
-    backdrop.querySelector('#arc-evt-cat')?.addEventListener('change', e => {
-      categoryFilter = e.target.value;
-      render();
-    });
-    backdrop.querySelector('#arc-evt-search')?.addEventListener('input', e => {
-      searchQuery = e.target.value;
-      render();
-    });
-    backdrop.querySelector('#arc-add-evt')?.addEventListener('click', async () => {
-      const newId = generateShortUid('evt_manual');
-      store.overrides.manualEvents.push({
-        id: newId,
-        category: categoryFilter === 'ALL' ? '情感互动' : categoryFilter,
-        floor_hint: state.latestFloor,
-        summary: '新手动补录记忆（点击此处编辑内容）',
-        actors: [],
-        known_by: [],
-        quotes: [],
-        cues: { entities: [], motifs: [] },
-        importance: 4,
-        pinned: true,
-        certainty: 'confirmed',
-      });
-      await persistChatStore();
-      const refreshed = await refreshDerivedStateAndPrompt();
-      if (refreshed) Object.assign(state, refreshed.derived);
-      render();
-    });
-    backdrop.querySelectorAll('.arc-evt-edit').forEach(inp => {
-      inp.addEventListener('change', async () => {
-        const id = inp.dataset.id;
-        store.overrides.events[id] = { ...(store.overrides.events[id] || {}), summary: inp.value };
-        store.overrides.lockedEventIds[id] = true;
-        await persistChatStore();
-        await refreshDerivedStateAndPrompt();
-      });
-    });
-    backdrop.querySelectorAll('.arc-pin-evt').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        const id = btn.dataset.id;
-        const curr = state.events.find(x => x.id === id);
-        store.overrides.pinnedEventIds[id] = !curr?.pinned;
-        await persistChatStore();
-        const refreshed = await refreshDerivedStateAndPrompt();
-        if (refreshed) Object.assign(state, refreshed.derived);
-        render();
-      });
-    });
-    backdrop.querySelectorAll('.arc-del-evt').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        store.overrides.events[btn.dataset.id] = { _deleted: true };
-        await persistChatStore();
-        const refreshed = await refreshDerivedStateAndPrompt();
-        if (refreshed) Object.assign(state, refreshed.derived);
-        render();
-      });
-    });
-
-    backdrop.querySelector('#arc-add-thread')?.addEventListener('click', async () => {
-      store.overrides.manualThreads.push({
-        id: generateShortUid('th_manual'),
-        kind: 'unfinished_action',
-        owners: [],
-        opened_floor: state.latestFloor,
-        importance: 4,
-        context: '新埋入的未完伏笔',
-        resolve_condition: '两人独处时',
-        status: 'open',
-      });
-      await persistChatStore();
-      const refreshed = await refreshDerivedStateAndPrompt();
-      if (refreshed) Object.assign(state, refreshed.derived);
-      render();
-    });
-    backdrop.querySelectorAll('.arc-th-ctx').forEach(inp => {
-      inp.addEventListener('change', async () => {
-        const id = inp.dataset.id;
-        store.overrides.threads[id] = { ...(store.overrides.threads[id] || {}), context: inp.value };
-        await persistChatStore();
-        await refreshDerivedStateAndPrompt();
-      });
-    });
-    backdrop.querySelectorAll('.arc-th-cond').forEach(inp => {
-      inp.addEventListener('change', async () => {
-        const id = inp.dataset.id;
-        store.overrides.threads[id] = { ...(store.overrides.threads[id] || {}), resolve_condition: inp.value };
-        await persistChatStore();
-        await refreshDerivedStateAndPrompt();
-      });
-    });
-    backdrop.querySelectorAll('.arc-arm-th').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        const id = btn.dataset.id;
-        const curr = state.threads.find(x => x.id === id);
-        const nextStatus = curr?.status === 'armed' ? 'open' : 'armed';
-        store.overrides.threads[id] = { ...(store.overrides.threads[id] || {}), status: nextStatus };
-        await persistChatStore();
-        const refreshed = await refreshDerivedStateAndPrompt();
-        if (refreshed) Object.assign(state, refreshed.derived);
-        render();
-      });
-    });
-    backdrop.querySelectorAll('.arc-resolve-th').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        const id = btn.dataset.id;
-        store.overrides.threads[id] = { ...(store.overrides.threads[id] || {}), status: 'resolved' };
-        await persistChatStore();
-        const refreshed = await refreshDerivedStateAndPrompt();
-        if (refreshed) Object.assign(state, refreshed.derived);
-        render();
-      });
-    });
-
-    backdrop.querySelectorAll('.arc-char-mask').forEach(inp => {
-      inp.addEventListener('change', async () => {
-        const id = inp.dataset.id;
-        store.overrides.characters[id] = { ...(store.overrides.characters[id] || {}), mask: inp.value };
-        await persistChatStore();
-        await refreshDerivedStateAndPrompt();
-      });
-    });
-    backdrop.querySelectorAll('.arc-char-desire').forEach(inp => {
-      inp.addEventListener('change', async () => {
-        const id = inp.dataset.id;
-        store.overrides.characters[id] = { ...(store.overrides.characters[id] || {}), desire: inp.value };
-        await persistChatStore();
-        await refreshDerivedStateAndPrompt();
-      });
-    });
-    backdrop.querySelectorAll('.arc-char-scene').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        const id = btn.dataset.id;
-        const curr = state.characters?.[id];
-        store.overrides.characters[id] = { ...(store.overrides.characters[id] || {}), in_scene: !curr?.in_scene };
-        await persistChatStore();
-        const refreshed = await refreshDerivedStateAndPrompt();
-        if (refreshed) Object.assign(state, refreshed.derived);
-        render();
-      });
-    });
-
-    backdrop.querySelector('#arc-tpl-switch')?.addEventListener('change', async e => {
-      const tpl = PRESET_TABLE_TEMPLATES[e.target.value];
-      if (!tpl) return;
-      store.stateTableSchema.templateId = tpl.id;
-      store.stateTableSchema.name = tpl.name;
-      store.stateTableSchema.columns = structuredClone(tpl.columns);
-      store.overrides.tableRows = null;
-      await persistChatStore();
-      const refreshed = await refreshDerivedStateAndPrompt();
-      if (refreshed) Object.assign(state, refreshed.derived);
-      render();
-    });
-    backdrop.querySelectorAll('.arc-lock-row').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        const rowId = btn.dataset.row;
-        const row = (state.stateTable?.rows || []).find(r => r.id === rowId);
-        if (!row) return;
-        const cols = state.stateTable?.columns || [];
-        const anyLocked = cols.some(c => store.overrides.lockedCells?.[`${rowId}.${c.key}`] !== undefined);
-        for (const c of cols) {
-          const cellKey = `${rowId}.${c.key}`;
-          if (anyLocked) delete store.overrides.lockedCells[cellKey];
-          else store.overrides.lockedCells[cellKey] = row.cells?.[c.key] || '';
-        }
-        await persistChatStore();
-        const refreshed = await refreshDerivedStateAndPrompt();
-        if (refreshed) Object.assign(state, refreshed.derived);
-        render();
-      });
-    });
-    backdrop.querySelectorAll('.arc-cell-edit').forEach(inp => {
-      inp.addEventListener('change', async () => {
-        const cellKey = `${inp.dataset.row}.${inp.dataset.col}`;
-        store.overrides.lockedCells[cellKey] = inp.value;
-        await persistChatStore();
-        await refreshDerivedStateAndPrompt();
-      });
-    });
-
-    backdrop.querySelector('#arc-save-api')?.addEventListener('click', () => {
-      const ch = backdrop.querySelector('#arc-api-channel').value;
-      const modVal = backdrop.querySelector('#arc-api-model').value.trim();
-      gs.retrieverApi.channel = ch;
-      if (ch === 'profile') gs.retrieverApi.profileId = modVal;
-      else gs.retrieverApi.model = modVal;
-      gs.retrieverApi.baseUrl = backdrop.querySelector('#arc-api-url').value.trim();
-      gs.retrieverApi.apiKey = backdrop.querySelector('#arc-api-key').value.trim();
-      saveGlobalSettings();
-      const stEl = backdrop.querySelector('#arc-api-status');
-      if (stEl) stEl.textContent = '✅ 已保存';
-    });
-
-    backdrop.querySelector('#arc-export-json')?.addEventListener('click', () => {
-      const blob = new Blob([JSON.stringify(store, null, 2)], { type: 'application/json' });
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = `arc-ledger-pack-${Date.now()}.json`;
-      a.click();
-    });
-
-    backdrop.querySelector('#arc-import-json')?.addEventListener('click', () => {
-      const fileInput = document.createElement('input');
-      fileInput.type = 'file';
-      fileInput.accept = '.json';
-      fileInput.onchange = async () => {
-        const file = fileInput.files?.[0];
-        if (!file) return;
-        const stEl = backdrop.querySelector('#arc-api-status');
-        try {
-          const parsed = validateImportedLedgerPack(await file.text());
-          const ctx = getSTContext();
-          if (ctx?.chatMetadata) {
-            ctx.chatMetadata[MODULE_KEY] = parsed;
-            await persistChatStore();
-            await refreshDerivedStateAndPrompt();
-            backdrop.remove();
-            openWorkbenchModal();
-          }
-        } catch (err) {
-          if (stEl) stEl.textContent = `❌ 导入失败：${err.message}`;
-        }
-      };
-      fileInput.click();
-    });
-
-    backdrop.querySelector('#arc-run-host-check')?.addEventListener('click', async () => {
-      const out = backdrop.querySelector('#arc-host-check-out');
-      const ctx = getSTContext();
-      const checks = [];
-      checks.push(`1. setExtensionPrompt 可用性: ${typeof ctx?.setExtensionPrompt === 'function' ? '✅ 支持（否则自动启用临时消息兜底）' : '⚠️ 未暴露，已启用 chat 临时注入兜底'}`);
-      const hasConnMgr = Boolean(ctx?.ConnectionManagerRequestService || globalThis?.ConnectionManagerRequestService);
-      checks.push(`2. ConnectionManagerRequestService 通道: ${hasConnMgr ? '✅ 可直接调用连接预设' : 'ℹ️ 当前未启用，请使用独立 OpenAI 直连模式'}`);
-      const sampleMsg = ctx?.chat?.[ctx.chat.length - 1];
-      checks.push(`3. Swipe 数组读取与持久化 extra.arc_branch_uids: ${sampleMsg ? `✅ 正常 (swipes=${sampleMsg.swipes?.length ?? 1})` : 'ℹ️ 当前聊天为空'}`);
-      const mvuCheck = await detectMVUEnvironment({ chat: ctx?.chat, chatMetadata: ctx?.chatMetadata });
-      checks.push(`4. MVU 变量环境探测: ${mvuCheck.detected ? `✅ 已识别 (${mvuCheck.source})` : 'ℹ️ 当前为普通非 MVU 卡'}`);
-      const t0 = performance.now();
-      const serializedBytes = new TextEncoder().encode(JSON.stringify(store)).length;
-      const dt = (performance.now() - t0).toFixed(2);
-      checks.push(`5. 当前记忆日志体积与序列化耗时: ${(serializedBytes / 1024).toFixed(1)} KB / ${dt} ms`);
-      out.textContent = checks.join('\n');
-    });
-  };
-
-  document.body.appendChild(backdrop);
-  render();
-}
-
-/* ---------------- Extension Lifecycle Initialization ---------------- */
-
-function mountExtensionUI() {
-  if (document.getElementById('arc-ledger-topbar-badge')) return;
-  const badge = document.createElement('div');
-  badge.id = 'arc-ledger-topbar-badge';
-  badge.innerHTML = `<span class="arc-dot"></span><span class="arc-badge-text">弧光账本 · 就绪</span>`;
-  badge.addEventListener('click', openWorkbenchModal);
-
-  const topBar = document.getElementById('top-settings-holder') || document.body;
-  topBar.appendChild(badge);
-
-  const extensionsMenu = document.getElementById('extensionsMenu');
-  if (extensionsMenu && !document.getElementById('arc-ledger-wand-item')) {
-    const item = document.createElement('div');
-    item.id = 'arc-ledger-wand-item';
-    item.className = 'list-group-item flex-container flexGap5 interactable';
-    item.innerHTML = `<span>📖</span><span>弧光账本 (ArcLedger)</span>`;
-    item.addEventListener('click', openWorkbenchModal);
-    extensionsMenu.appendChild(item);
-  }
-}
-
-function validateImportedLedgerPack(rawText) {
-  let parsed;
-  try {
-    parsed = typeof rawText === 'string' ? JSON.parse(rawText) : rawText;
-  } catch {
-    throw new Error('文件内容不是合法 JSON');
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('记忆包根结构必须为 JSON 对象');
-  }
-  if (!parsed.ops || typeof parsed.ops !== 'object' || Array.isArray(parsed.ops)) {
-    throw new Error('缺少有效的 ops 字段，不是有效的弧光账本记忆包');
-  }
-  const base = createEmptyLedgerStore();
-  return {
-    ...base,
-    ...parsed,
-    overrides: { ...base.overrides, ...(parsed.overrides || {}) },
-    stateTableSchema: { ...base.stateTableSchema, ...(parsed.stateTableSchema || {}) },
-  };
-}
-
-function initExtension() {
-  const initCtx = getSTContext();
-  if (!initCtx?.eventSource) return;
-
-  if (typeof document !== 'undefined') {
-    mountExtensionUI();
-  }
-  const { eventSource, event_types } = initCtx;
-
-  const syncEvents = [
-    event_types.CHAT_CHANGED,
-    event_types.MESSAGE_SWIPED,
-    event_types.MESSAGE_DELETED,
-    event_types.MESSAGE_EDITED,
-    event_types.MESSAGE_RECEIVED,
-    event_types.GENERATION_ENDED,
-  ].filter(Boolean);
-
-  for (const evtName of syncEvents) {
-    eventSource.on(evtName, () => {
-      const liveCtx = getSTContext();
-      if (liveCtx?.chat) purgeEphemeralMessages(liveCtx.chat);
-      if (evtName === event_types.CHAT_CHANGED) {
-        runtimeStatus.activeController?.abort();
-        for (const ac of archivistControllers) ac.abort();
-        archivistControllers.clear();
-        lastRetrievalSnapshot = null;
-        lastGroupTurnCache = { chatId: null, userBranchUid: null, retrieval: null };
+    const renderBanners = (status, ctx) => {
+      const banners = [];
+      if (status.sleeping) {
+        banners.push(`
+          <div class="arc-banner sleep">
+            <span>💤 当前处于酒馆原生群聊模式，ArcLedger v2 仅支持单卡（含单卡多NPC），已自动休眠（零注入、零写入、已卸载原生工具）。</span>
+            <span class="arc-tag muted">${escapeHtml(status.sleepingReason)}</span>
+          </div>
+        `);
       }
-      refreshDerivedStateAndPrompt();
-    });
+      if (status.conflictState) {
+        banners.push(`
+          <div class="arc-banner warn">
+            <span>⚠️ 检测到 PC ↔ 手机多端账本分歧，请选择保留版本：</span>
+            <div style="display:flex;gap:6px;">
+              <button class="arc-btn warn" id="arc-conflict-local">保留本机版本</button>
+              <button class="arc-btn primary" id="arc-conflict-remote">使用云端版本</button>
+            </div>
+          </div>
+        `);
+      }
+      if (status.dirtyFloors.length > 0 && !status.dirtyBannerIgnored) {
+        const minDirty = status.dirtyFloors[0];
+        banners.push(`
+          <div class="arc-banner warn">
+            <span>⚠️ 检测到第 ${status.dirtyFloors.join(', ')} 楼正文被修改或切换 Swipe，与已归档水位不一致。</span>
+            <div style="display:flex;gap:6px;">
+              <button class="arc-btn warn" id="arc-dirty-refill" data-floor="${minDirty}">✂️ 从第 ${minDirty} 楼砍头重填</button>
+              <button class="arc-btn" id="arc-dirty-ignore">忽略</button>
+            </div>
+          </div>
+        `);
+      }
+      if (status.hasDeleteUndo) {
+        banners.push(`
+          <div class="arc-banner info">
+            <span>ℹ️ 上次删楼已自动截断后续水位线。若为误删可一键恢复：</span>
+            <button class="arc-btn primary" id="arc-undo-delete">↩️ 撤销上次删楼截断</button>
+          </div>
+        `);
+      }
+      if (status.nativeToolsFallbackReason) {
+        banners.push(`
+          <div class="arc-banner info">
+            <span>ℹ️ Mode 3 原生工具已自动回退至 ${escapeHtml(status.effectiveReadMode)}：${escapeHtml(status.nativeToolsFallbackReason)}</span>
+          </div>
+        `);
+      }
+      const errs = controller.getVisibleErrors();
+      if (errs.length > 0) {
+        const latest = errs[errs.length - 1];
+        banners.push(`
+          <div class="arc-banner error">
+            <span>🚨 增强槽诊断报错 [${escapeHtml(latest.slot)}] ${latest.httpStatus ? `HTTP ${latest.httpStatus}` : ''} (${escapeHtml(latest.category)}): ${escapeHtml(latest.message)} ${latest.rawSnippet ? `| ${escapeHtml(latest.rawSnippet.slice(0, 120))}` : ''}</span>
+            <div style="display:flex;gap:6px;">
+              <button class="arc-btn" id="arc-copy-err-json">📋 复制错误 JSON</button>
+              <button class="arc-btn danger" id="arc-clear-errs">清除报错</button>
+            </div>
+          </div>
+        `);
+      }
+      if (ctx?.chatMetadata?.arcLedger) {
+        banners.push(`
+          <div class="arc-banner info">
+            <span>🧹 检测到旧版 M0 聊天元数据 (chatMetadata.arcLedger)，v2 已隔离不迁移。</span>
+            <button class="arc-btn" id="arc-purge-m0">一键清理旧版 M0 数据</button>
+          </div>
+        `);
+      }
+      return banners.join('');
+    };
+
+    const render = () => {
+      const ctx = globalThis?.SillyTavern?.getContext?.() || null;
+      const settings = controller.getSettings();
+      const status = controller.getRuntimeStatus();
+      const ledger = controller.getActiveLedger() || createEmptyLedger();
+      const compiled = controller.getLastCompiledSnapshot();
+      const peersArr = Object.values(ledger.peers || {}).filter(p => p && p.status !== 'merged');
+      const openThreads = (ledger.threads || []).filter(t => t.status === 'open' || t.status === 'armed').length;
+
+      backdrop.innerHTML = `
+        <div class="arc-modal-window">
+          <div class="arc-modal-header">
+            <div class="arc-modal-title">
+              <span>📖 弧光账本 · ArcLedger v2.0</span>
+              <span class="arc-tag ok">水位 #${ledger.lastArchivedFloor}</span>
+              <span class="arc-tag">观察 ${ledger.observations.length}</span>
+              <span class="arc-tag">人物 ${peersArr.length}</span>
+              <span class="arc-tag warn">活跃伏笔 ${openThreads}</span>
+              <span class="arc-tag">静态 ${compiled.staticTokens}/${compiled.budgetTokens}t</span>
+            </div>
+            <div style="display:flex;gap:6px;">
+              ${status.recallInFlight ? `<button class="arc-btn danger" id="arc-abort-recall">⏭️ 跳过本轮查档</button>` : ''}
+              <button class="arc-btn" id="arc-close-modal">✕ 关闭</button>
+            </div>
+          </div>
+
+          ${renderBanners(status, ctx)}
+
+          <div class="arc-tabs">
+            <button class="arc-tab-btn ${activeTab === 'overview' ? 'active' : ''}" data-tab="overview">⚙️ 1. 总览与配置</button>
+            <button class="arc-tab-btn ${activeTab === 'observations' ? 'active' : ''}" data-tab="observations">📜 2. 观察与卷宗</button>
+            <button class="arc-tab-btn ${activeTab === 'peers' ? 'active' : ''}" data-tab="peers">💞 3. 人物与关系网</button>
+            <button class="arc-tab-btn ${activeTab === 'threads' ? 'active' : ''}" data-tab="threads">🧵 4. 伏笔与心结</button>
+            <button class="arc-tab-btn ${activeTab === 'world' ? 'active' : ''}" data-tab="world">🗺️ 5. 世界与自定义表</button>
+            <button class="arc-tab-btn ${activeTab === 'trace' ? 'active' : ''}" data-tab="trace">🔍 6. 查档轨迹与注入预览</button>
+          </div>
+
+          <div class="arc-modal-body" id="arc-tab-content"></div>
+        </div>
+      `;
+
+      const body = backdrop.querySelector('#arc-tab-content');
+
+      if (activeTab === 'overview') {
+        body.innerHTML = `
+          <div class="arc-card">
+            <div class="arc-card-title"><span>🎛️ 核心引擎与读取模式</span></div>
+            <div class="arc-grid-3">
+              <label class="arc-field">
+                <span>引擎总开关</span>
+                <div><input type="checkbox" id="arc-cfg-enabled" ${settings.enabled ? 'checked' : ''}/> 启用 ArcLedger v2</div>
+              </label>
+              <label class="arc-field">
+                <span>读取模式 (1 / 2 / 3 切换)</span>
+                <select class="arc-select" id="arc-cfg-readmode">
+                  <option value="pure_wide_prefix" ${settings.readMode === 'pure_wide_prefix' ? 'selected' : ''}>Mode 1: 纯宽前缀缓存 (0ms 零等待)</option>
+                  <option value="hybrid_subagent" ${settings.readMode === 'hybrid_subagent' ? 'selected' : ''}>Mode 2: 宽前缀 + 隔离查档子代理 (默认)</option>
+                  <option value="native_main_tools" ${settings.readMode === 'native_main_tools' ? 'selected' : ''}>Mode 3: 主模型原生 Function Calling</option>
+                </select>
+              </label>
+              <label class="arc-field">
+                <span>前缀预算档位 (KV 缓存冻结区)</span>
+                <select class="arc-select" id="arc-cfg-budget">
+                  <option value="light" ${settings.budgetPreset === 'light' ? 'selected' : ''}>轻盈 6k tokens</option>
+                  <option value="standard" ${settings.budgetPreset === 'standard' ? 'selected' : ''}>标准 18k tokens (推荐)</option>
+                  <option value="deep_sandbox" ${settings.budgetPreset === 'deep_sandbox' ? 'selected' : ''}>深度沙盒 45k tokens</option>
+                  <option value="custom" ${settings.budgetPreset === 'custom' ? 'selected' : ''}>自定义 tokens</option>
+                </select>
+              </label>
+            </div>
+            <div class="arc-grid-3" style="margin-top:8px;">
+              <label class="arc-field">
+                <span>自定义预算 (仅 custom 生效)</span>
+                <input class="arc-input" type="number" id="arc-cfg-custom-budget" value="${escapeHtml(settings.customBudgetTokens)}"/>
+              </label>
+              <label class="arc-field">
+                <span>Mode 2 隐式触发门控</span>
+                <select class="arc-select" id="arc-cfg-gate">
+                  <option value="auto" ${settings.subagentGateMode === 'auto' ? 'selected' : ''}>auto (组合门控自动触发)</option>
+                  <option value="always" ${settings.subagentGateMode === 'always' ? 'selected' : ''}>always (每轮必查)</option>
+                  <option value="manual" ${settings.subagentGateMode === 'manual' ? 'selected' : ''}>manual (仅手动)</option>
+                </select>
+              </label>
+              <label class="arc-field">
+                <span>酒馆正则清洗兜底</span>
+                <div><input type="checkbox" id="arc-cfg-native-regex" ${settings.useNativeRegex ? 'checked' : ''}/> 优先调用酒馆原生正则引擎</div>
+              </label>
+            </div>
+          </div>
+
+          <div class="arc-card">
+            <div class="arc-card-title"><span>🔌 模型槽 1：必填副 API（查档 / 观察归档）</span></div>
+            <div class="arc-grid-2">
+              <label class="arc-field">
+                <span>通道模式</span>
+                <select class="arc-select" id="arc-api-channel">
+                  <option value="direct" ${settings.apiConfig.channel === 'direct' ? 'selected' : ''}>独立 OpenAI 兼容直连</option>
+                  <option value="profile" ${settings.apiConfig.channel === 'profile' ? 'selected' : ''}>复用酒馆 Connection Profile</option>
+                </select>
+              </label>
+              <label class="arc-field">
+                <span>Model / Profile ID</span>
+                <input class="arc-input" id="arc-api-model" value="${escapeHtml(settings.apiConfig.channel === 'profile' ? settings.apiConfig.profileId : settings.apiConfig.model)}"/>
+              </label>
+              <label class="arc-field">
+                <span>Base URL</span>
+                <input class="arc-input" id="arc-api-url" placeholder="https://api.example.com/v1" value="${escapeHtml(settings.apiConfig.baseUrl)}"/>
+              </label>
+              <label class="arc-field">
+                <span>API Key</span>
+                <input class="arc-input" type="password" id="arc-api-key" value="${escapeHtml(settings.apiConfig.apiKey)}"/>
+              </label>
+            </div>
+            <div class="arc-toolbar" style="margin-top:8px;">
+              <label><input type="checkbox" id="arc-obs-same" ${settings.observerApiConfig.useSameAsMain ? 'checked' : ''}/> 写档 Observer 复用上方主副 API（取消可写查分设）</label>
+              <button class="arc-btn" id="arc-fetch-models">📥 拉取 /models</button>
+              <button class="arc-btn" id="arc-test-main-api">🧪 测试连接</button>
+              <span id="arc-main-api-msg" class="arc-muted"></span>
+            </div>
+            ${!settings.observerApiConfig.useSameAsMain ? `
+              <div class="arc-grid-3" style="margin-top:8px;">
+                <input class="arc-input" id="arc-obs-url" placeholder="Observer Base URL" value="${escapeHtml(settings.observerApiConfig.baseUrl)}"/>
+                <input class="arc-input" type="password" id="arc-obs-key" placeholder="Observer API Key" value="${escapeHtml(settings.observerApiConfig.apiKey)}"/>
+                <input class="arc-input" id="arc-obs-model" placeholder="Observer Model" value="${escapeHtml(settings.observerApiConfig.model)}"/>
+              </div>
+            ` : ''}
+          </div>
+
+          <div class="arc-grid-2">
+            <div class="arc-card">
+              <div class="arc-card-title"><span>⚡ 模型槽 2（可选）：快速决策路由模型</span></div>
+              <div class="arc-toolbar">
+                <label><input type="checkbox" id="arc-dr-enabled" ${settings.decisionRouterConfig.enabled ? 'checked' : ''}/> 启用决策路由</label>
+                <label><input type="checkbox" id="arc-dr-strict" ${settings.decisionRouterConfig.strictHaltOnError ? 'checked' : ''}/> 严格报错中断发送</label>
+              </div>
+              <div class="arc-grid-2">
+                <input class="arc-input" id="arc-dr-url" placeholder="Base URL" value="${escapeHtml(settings.decisionRouterConfig.baseUrl || '')}"/>
+                <input class="arc-input" id="arc-dr-model" placeholder="Model" value="${escapeHtml(settings.decisionRouterConfig.model || '')}"/>
+                <input class="arc-input" type="password" id="arc-dr-key" placeholder="API Key" value="${escapeHtml(settings.decisionRouterConfig.apiKey || '')}"/>
+                <button class="arc-btn" id="arc-test-dr">🧪 测试决策槽</button>
+              </div>
+            </div>
+
+            <div class="arc-card">
+              <div class="arc-card-title"><span>🧲 模型槽 3（可选）：Embedding 向量语义召回</span></div>
+              <div class="arc-toolbar">
+                <label><input type="checkbox" id="arc-emb-enabled" ${settings.embeddingRecallConfig.enabled ? 'checked' : ''}/> 启用向量召回</label>
+                <label><input type="checkbox" id="arc-emb-strict" ${settings.embeddingRecallConfig.strictHaltOnError ? 'checked' : ''}/> 严格报错中断发送</label>
+              </div>
+              <div class="arc-grid-2">
+                <input class="arc-input" id="arc-emb-url" placeholder="Base URL" value="${escapeHtml(settings.embeddingRecallConfig.baseUrl || '')}"/>
+                <input class="arc-input" id="arc-emb-model" placeholder="Embedding Model" value="${escapeHtml(settings.embeddingRecallConfig.model || '')}"/>
+                <input class="arc-input" type="password" id="arc-emb-key" placeholder="API Key" value="${escapeHtml(settings.embeddingRecallConfig.apiKey || '')}"/>
+                <button class="arc-btn" id="arc-test-emb">🧪 测试向量槽</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="arc-card">
+            <div class="arc-card-title"><span>🌊 水位线 · 补档控制 · 砍头重填 · 宿主 5 项自检</span></div>
+            <div class="arc-toolbar">
+              <button class="arc-btn primary" id="arc-save-all-cfg">💾 保存全部配置</button>
+              <button class="arc-btn" id="arc-run-backfill" ${status.backfillRunning ? 'disabled' : ''}>▶️ 启动补档 (${status.pendingFloors.length} 待归档)</button>
+              <button class="arc-btn warn" id="arc-toggle-pause">${status.backfillPaused ? '▶️ 恢复补档' : '⏸️ 暂停补档'}</button>
+              <input class="arc-input" type="number" id="arc-refill-floor" style="width:90px;" value="0" min="0"/>
+              <button class="arc-btn danger" id="arc-do-refill">✂️ 砍头重填</button>
+              <button class="arc-btn" id="arc-run-selfcheck">🧪 运行 5 项宿主自检</button>
+            </div>
+            ${hostCheckOutput ? `<pre class="arc-pre">${escapeHtml(hostCheckOutput)}</pre>` : ''}
+          </div>
+        `;
+      } else if (activeTab === 'observations') {
+        const categories = [...new Set((ledger.observations || []).map(o => o.category).filter(Boolean))];
+        const filteredObs = (ledger.observations || []).filter(o => {
+          if (obsFloorFilter !== '' && String(o.sourceFloor) !== String(obsFloorFilter).trim()) return false;
+          if (obsCatFilter !== 'ALL' && o.category !== obsCatFilter) return false;
+          if (obsFrameFilter !== 'ALL' && (o.frame || 'present') !== obsFrameFilter) return false;
+          if (obsKnownFilter.trim()) {
+            const q = obsKnownFilter.trim().toLowerCase();
+            if (!(o.knownBy || []).some(k => String(k).toLowerCase().includes(q))) return false;
+          }
+          return true;
+        });
+
+        body.innerHTML = `
+          <div class="arc-toolbar">
+            <input class="arc-input" id="arc-obs-floor" style="width:90px;" placeholder="楼层 #" value="${escapeHtml(obsFloorFilter)}"/>
+            <select class="arc-select" id="arc-obs-cat">
+              <option value="ALL">全部分类</option>
+              ${categories.map(c => `<option value="${escapeHtml(c)}" ${obsCatFilter === c ? 'selected' : ''}>${escapeHtml(c)}</option>`).join('')}
+            </select>
+            <select class="arc-select" id="arc-obs-frame">
+              <option value="ALL">全部框架 (frame)</option>
+              <option value="present" ${obsFrameFilter === 'present' ? 'selected' : ''}>present</option>
+              <option value="flashback" ${obsFrameFilter === 'flashback' ? 'selected' : ''}>flashback</option>
+              <option value="hypothetical" ${obsFrameFilter === 'hypothetical' ? 'selected' : ''}>hypothetical</option>
+              <option value="rumor" ${obsFrameFilter === 'rumor' ? 'selected' : ''}>rumor</option>
+            </select>
+            <input class="arc-input" id="arc-obs-known" placeholder="按知情者 ID 筛选..." value="${escapeHtml(obsKnownFilter)}"/>
+            <button class="arc-btn primary" id="arc-add-obs">＋ 新增观察</button>
+          </div>
+          <table class="arc-table">
+            <thead><tr><th>ID / 楼层</th><th>分类 / 框架</th><th>事实摘要 & 原话校验</th><th>知情者 / 状态</th><th>操作</th></tr></thead>
+            <tbody>
+              ${filteredObs.map(o => `
+                <tr>
+                  <td><strong>${escapeHtml(o.id)}</strong><br/><span class="arc-tag">#${o.sourceFloor ?? 0}楼</span></td>
+                  <td>${escapeHtml(o.category || 'event')}<br/><span class="arc-tag muted">${escapeHtml(o.frame || 'present')}</span></td>
+                  <td>
+                    <input class="arc-input arc-obs-edit" data-id="${escapeHtml(o.id)}" style="width:100%" value="${escapeHtml(o.fact || '')}"/>
+                    ${(o.verifiedQuotes || []).map(q => `
+                      <div class="arc-quote">
+                        ${q.verified !== false ? '<span class="arc-tag ok">✓ verified</span>' : '<span class="arc-tag warn">? unverified</span>'}
+                        「${escapeHtml(q.text)}」
+                      </div>
+                    `).join('')}
+                  </td>
+                  <td>
+                    <div class="arc-muted">知情: ${escapeHtml((o.knownBy || []).join(', ') || '全员')}</div>
+                    ${o.pinned ? '<span class="arc-tag ok">📌 置顶</span>' : ''}
+                    ${o.userLocked ? '<span class="arc-tag warn">🔒 P0锁</span>' : ''}
+                  </td>
+                  <td>
+                    <button class="arc-btn arc-obs-pin" data-id="${escapeHtml(o.id)}">${o.pinned ? '取消置顶' : '📌置顶'}</button>
+                    <button class="arc-btn arc-obs-lock" data-id="${escapeHtml(o.id)}">${o.userLocked ? '解锁' : '🔒P0锁'}</button>
+                    <button class="arc-btn danger arc-obs-refill" data-floor="${o.sourceFloor ?? 0}">✂️从此楼重填</button>
+                  </td>
+                </tr>
+              `).join('') || '<tr><td colspan="5" style="text-align:center;" class="arc-muted">暂无观察记录</td></tr>'}
+            </tbody>
+          </table>
+          <div class="arc-card" style="margin-top:12px;">
+            <div class="arc-card-title"><span>📚 Epoch 阶段卷宗 (${(ledger.epochs || []).length})</span></div>
+            ${(ledger.epochs || []).map(ep => `
+              <div style="margin-bottom:6px;font-size:12px;">
+                <span class="arc-tag">${escapeHtml(ep.id)}</span>
+                <span class="arc-tag muted">#${ep.startFloor}~#${ep.endFloor}</span>
+                ${escapeHtml(ep.summary || '')}
+              </div>
+            `).join('') || '<div class="arc-muted">暂无阶段卷宗（随对话推进由 Reflector 自动压缩生成）。</div>'}
+          </div>
+        `;
+      } else if (activeTab === 'peers') {
+        const tiers = ['core', 'recurring', 'transient', 'dormant'];
+        body.innerHTML = `
+          <div class="arc-card">
+            <div class="arc-card-title"><span>🔀 一键合并别名角色 (Peer Alias Merge)</span></div>
+            <div class="arc-toolbar">
+              <select class="arc-select" id="arc-merge-src">
+                <option value="">选择被合并角色...</option>
+                ${peersArr.map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(p.id)})</option>`).join('')}
+              </select>
+              <span>➔ 合并入</span>
+              <select class="arc-select" id="arc-merge-dst">
+                <option value="">选择目标主角色...</option>
+                ${peersArr.map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(p.id)})</option>`).join('')}
+              </select>
+              <button class="arc-btn primary" id="arc-do-merge-peer">确认合并</button>
+            </div>
+          </div>
+
+          ${tiers.map(tier => {
+            const list = peersArr.filter(p => (p.tier || 'recurring') === tier);
+            if (list.length === 0) return '';
+            return `
+              <div class="arc-card">
+                <div class="arc-card-title"><span>人物分层：${tier.toUpperCase()} (${list.length})</span></div>
+                ${list.map(p => `
+                  <div style="border-top:1px solid rgba(148,163,184,0.15);padding-top:8px;margin-top:8px;">
+                    <div class="arc-toolbar">
+                      <strong>${escapeHtml(p.name)}</strong>
+                      <span class="arc-tag muted">${escapeHtml(p.id)}</span>
+                      <span class="arc-tag">${escapeHtml((p.aliases || []).join(' / ') || '无别名')}</span>
+                      <select class="arc-select arc-peer-tier" data-id="${escapeHtml(p.id)}">
+                        ${tiers.map(t => `<option value="${t}" ${p.tier === t ? 'selected' : ''}>${t}</option>`).join('')}
+                      </select>
+                      <button class="arc-btn arc-peer-lock" data-id="${escapeHtml(p.id)}">${p.userLocked ? '🔓 解除P0锁' : '🔒 字段P0锁'}</button>
+                    </div>
+                    <div class="arc-grid-2">
+                      <input class="arc-input arc-peer-mask" data-id="${escapeHtml(p.id)}" placeholder="表层姿态 (surfaceMask)" value="${escapeHtml(p.surfaceMask || '')}"/>
+                      <input class="arc-input arc-peer-desire" data-id="${escapeHtml(p.id)}" placeholder="底层诉求 (coreDesire)" value="${escapeHtml(p.coreDesire || '')}"/>
+                    </div>
+                    <div class="arc-muted" style="margin-top:4px;">
+                      认知视界 (Epistemic): ${(p.epistemicNotes || []).map(n => escapeHtml(n.text || n)).join(' ； ') || '暂无特殊认知盲区'}
+                    </div>
+                  </div>
+                `).join('')}
+              </div>
+            `;
+          }).join('') || '<div class="arc-card arc-muted">暂无人物档案。</div>'}
+
+          <div class="arc-card">
+            <div class="arc-card-title"><span>🕸️ 有向关系网 (User↔NPC & NPC↔NPC · ${(ledger.relations || []).length})</span></div>
+            <table class="arc-table">
+              <thead><tr><th>有向边</th><th>关系标签</th><th>表层 / 内心态度</th><th>心结 / 锁定</th></tr></thead>
+              <tbody>
+                ${(ledger.relations || []).map(r => `
+                  <tr>
+                    <td><strong>${escapeHtml(r.fromId)} ➔ ${escapeHtml(r.toId)}</strong></td>
+                    <td><input class="arc-input arc-rel-label" data-id="${escapeHtml(r.id)}" value="${escapeHtml(r.label || '')}"/></td>
+                    <td>
+                      <div class="arc-muted">表: ${escapeHtml(r.surfaceAttitude || '-')}</div>
+                      <div class="arc-muted">里: ${escapeHtml(r.innerAttitude || '-')}</div>
+                    </td>
+                    <td>
+                      <div class="arc-muted">心结: ${(r.openKnots || []).map(k => escapeHtml(k.desc)).join('；') || '无'}</div>
+                      <button class="arc-btn arc-rel-lock" data-id="${escapeHtml(r.id)}">${r.userLocked ? '🔓解锁' : '🔒锁定'}</button>
+                    </td>
+                  </tr>
+                `).join('') || '<tr><td colspan="4" class="arc-muted" style="text-align:center;">暂无有向关系边</td></tr>'}
+              </tbody>
+            </table>
+          </div>
+        `;
+      } else if (activeTab === 'threads') {
+        const statuses = ['open', 'armed', 'dormant', 'resolved', 'dropped'];
+        body.innerHTML = `
+          <div class="arc-toolbar">
+            <button class="arc-btn primary" id="arc-add-thread">＋ 新增伏笔 / 心结</button>
+          </div>
+          <div class="arc-kanban">
+            ${statuses.map(st => {
+              const items = (ledger.threads || []).filter(t => (t.status || 'open') === st);
+              return `
+                <div class="arc-kanban-col">
+                  <div class="arc-kanban-hdr"><span>${st.toUpperCase()}</span><span>${items.length}</span></div>
+                  ${items.map(t => `
+                    <div class="arc-card" style="padding:8px;margin-bottom:8px;">
+                      <div style="font-size:12px;font-weight:600;margin-bottom:4px;">${escapeHtml(t.summary || t.context || t.id)}</div>
+                      <div class="arc-muted" style="margin-bottom:6px;">条件: ${escapeHtml(t.triggerCondition || t.resolveCondition || '-')}</div>
+                      <div style="display:flex;gap:4px;flex-wrap:wrap;">
+                        <select class="arc-select arc-th-status" data-id="${escapeHtml(t.id)}" style="padding:2px 4px;font-size:11px;">
+                          ${statuses.map(s => `<option value="${s}" ${st === s ? 'selected' : ''}>${s}</option>`).join('')}
+                        </select>
+                        <button class="arc-btn arc-th-lock" data-id="${escapeHtml(t.id)}" style="padding:2px 6px;font-size:11px;">${t.userLocked ? '🔓' : '🔒P0'}</button>
+                      </div>
+                    </div>
+                  `).join('') || '<div class="arc-muted">空</div>'}
+                </div>
+              `;
+            }).join('')}
+          </div>
+        `;
+      } else if (activeTab === 'world') {
+        const ss = ledger.worldState?.sceneState || {};
+        const tables = Object.values(ledger.customTables || {});
+        const mvu = ledger.mvuMirror || {};
+        body.innerHTML = `
+          <div class="arc-grid-2">
+            <div class="arc-card">
+              <div class="arc-card-title"><span>📍 当前场景与世界状态</span></div>
+              <div class="arc-muted">时间: ${escapeHtml(ss.storyTime || '-')} | 地点: ${escapeHtml(ss.location || '-')} | 氛围: ${escapeHtml(ss.atmosphere || '-')}</div>
+              <div class="arc-muted" style="margin-top:4px;">在场人物: ${escapeHtml((ss.presentPeers || []).join(', ') || '-')}</div>
+              <div class="arc-muted" style="margin-top:4px;">地点 (${(ledger.worldState?.locations || []).length}) · 势力 (${(ledger.worldState?.factions || []).length}) · 物品 (${(ledger.worldState?.items || []).length})</div>
+            </div>
+            <div class="arc-card">
+              <div class="arc-card-title"><span>📊 MVU 只读镜像（含 Delta 去重）</span></div>
+              <div class="arc-muted">状态: ${mvu.detected ? `✅ 已接入 (${escapeHtml(mvu.source)})` : '未检测到 MVU'}</div>
+              <div class="arc-muted" style="margin-top:4px;">近期 Delta: ${escapeHtml((mvu.recentDeltas || []).slice(0, 4).join(' | ') || '无变化')}</div>
+            </div>
+          </div>
+
+          <div class="arc-card">
+            <div class="arc-card-title"><span>✨ AI 读卡建表向导（自然语言需求 + 两步预览确认）</span></div>
+            <div class="arc-toolbar">
+              <input class="arc-input" id="arc-wizard-req" style="flex:1;min-width:240px;" placeholder="例：帮我建一张宗门功法境界表和任务悬赏表，排除MVU已有的血量金币..."/>
+              <button class="arc-btn primary" id="arc-wizard-propose">1️⃣ 生成建表提案</button>
+              <button class="arc-btn" id="arc-tpl-export">📤 导出表模板</button>
+              <button class="arc-btn" id="arc-tpl-import">📥 导入表模板</button>
+              <button class="arc-btn" id="arc-add-table">＋ 新建空白自定义表</button>
+            </div>
+            ${schemaWizardStatus ? `<div class="arc-muted" style="margin-bottom:6px;">${escapeHtml(schemaWizardStatus)}</div>` : ''}
+            ${schemaProposalDraft ? `
+              <div class="arc-card" style="background:#162033;">
+                <div style="font-weight:600;margin-bottom:6px;">2️⃣ 提案预览（确认后写入账本）：</div>
+                <pre class="arc-pre">${escapeHtml(JSON.stringify(schemaProposalDraft, null, 2))}</pre>
+                <div class="arc-toolbar" style="margin-top:8px;">
+                  <button class="arc-btn primary" id="arc-wizard-confirm-append">✅ 确认追加应用</button>
+                  <button class="arc-btn warn" id="arc-wizard-confirm-replace">♻️ 替换同名表应用</button>
+                  <button class="arc-btn" id="arc-wizard-cancel">取消</button>
+                </div>
+              </div>
+            ` : ''}
+          </div>
+
+          ${tables.map(tbl => `
+            <div class="arc-card">
+              <div class="arc-card-title">
+                <span>📋 ${escapeHtml(tbl.name || tbl.id)} <span class="arc-tag muted">${escapeHtml(tbl.id)}</span></span>
+                <div style="display:flex;gap:6px;">
+                  <button class="arc-btn arc-tbl-add-row" data-tid="${escapeHtml(tbl.id)}">＋ 加一行</button>
+                  <button class="arc-btn danger arc-tbl-del" data-tid="${escapeHtml(tbl.id)}">删除表</button>
+                </div>
+              </div>
+              <table class="arc-table">
+                <thead>
+                  <tr>
+                    ${(tbl.columns || []).map(c => `<th>${escapeHtml(c.label || c.key)}</th>`).join('')}
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${(tbl.rows || []).map(row => `
+                    <tr>
+                      ${(tbl.columns || []).map(c => `
+                        <td><input class="arc-input arc-tbl-cell" data-tid="${escapeHtml(tbl.id)}" data-rid="${escapeHtml(row.id)}" data-col="${escapeHtml(c.key)}" style="width:100%" value="${escapeHtml(row.cells?.[c.key] ?? '')}"/></td>
+                      `).join('')}
+                      <td><button class="arc-btn arc-tbl-row-lock" data-tid="${escapeHtml(tbl.id)}" data-rid="${escapeHtml(row.id)}">${row.userLocked ? '🔓' : '🔒'}</button></td>
+                    </tr>
+                  `).join('') || `<tr><td colspan="${(tbl.columns?.length || 0) + 1}" class="arc-muted" style="text-align:center;">暂无数据行</td></tr>`}
+                </tbody>
+              </table>
+            </div>
+          `).join('') || '<div class="arc-card arc-muted">暂无自定义扩展表，可使用上方 AI 读卡建表向导或新建空白表。</div>'}
+        `;
+      } else if (activeTab === 'trace') {
+        const traces = controller.getTraceLog();
+        const errs = controller.getVisibleErrors();
+        body.innerHTML = `
+          <div class="arc-card">
+            <div class="arc-card-title">
+              <span>🧊 静态前缀缓存状态 & 一键刷新</span>
+              <button class="arc-btn primary" id="arc-refresh-static">🔄 立即刷新静态快照</button>
+            </div>
+            <div class="arc-toolbar">
+              <span class="arc-tag">生效模式: ${escapeHtml(compiled.effectiveReadMode)}</span>
+              <span class="arc-tag ok">冻结楼层: #${compiled.frozenAtFloor}</span>
+              <span class="arc-tag">KV 缓存复用轮数: ${compiled.reusedTurns}</span>
+              <span class="arc-tag">静态 ${compiled.staticTokens}t / 动态 ${compiled.dynamicTokens}t (预算 ${compiled.budgetTokens}t)</span>
+            </div>
+          </div>
+
+          <div class="arc-grid-2">
+            <div class="arc-card">
+              <div class="arc-card-title"><span>arc_ledger_static (冻结宽前缀)</span></div>
+              <pre class="arc-pre">${escapeHtml(compiled.staticText || '(空)')}</pre>
+            </div>
+            <div class="arc-card">
+              <div class="arc-card-title"><span>arc_ledger_dynamic (@D${settings.injectionDepth} 易变动态注入)</span></div>
+              <pre class="arc-pre">${escapeHtml(compiled.dynamicText || '(空)')}</pre>
+            </div>
+          </div>
+
+          <div class="arc-grid-2">
+            <div class="arc-card">
+              <div class="arc-card-title"><span>🛰️ 实时查档 / 决策路由 / 向量调用轨迹 (${traces.length})</span></div>
+              <pre class="arc-pre">${escapeHtml(traces.length ? JSON.stringify(traces.slice(0, 15), null, 2) : '暂无查档轨迹')}</pre>
+            </div>
+            <div class="arc-card">
+              <div class="arc-card-title">
+                <span>🚨 显式错误诊断日志 (${errs.length})</span>
+                ${errs.length ? '<button class="arc-btn" id="arc-copy-all-errs">📋 复制全部 JSON</button>' : ''}
+              </div>
+              <pre class="arc-pre">${escapeHtml(errs.length ? JSON.stringify(errs, null, 2) : '运行正常，无错误记录')}</pre>
+            </div>
+          </div>
+        `;
+      }
+
+      // Bind common modal & banner handlers
+      backdrop.querySelector('#arc-close-modal')?.addEventListener('click', () => backdrop.remove());
+      backdrop.querySelector('#arc-abort-recall')?.addEventListener('click', () => {
+        controller.abortCurrentRecall();
+        render();
+      });
+      backdrop.querySelectorAll('.arc-tab-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          activeTab = btn.dataset.tab;
+          render();
+        });
+      });
+
+      backdrop.querySelector('#arc-conflict-local')?.addEventListener('click', async () => {
+        await controller.resolveConflict('local');
+        render();
+      });
+      backdrop.querySelector('#arc-conflict-remote')?.addEventListener('click', async () => {
+        await controller.resolveConflict('remote');
+        render();
+      });
+      backdrop.querySelector('#arc-dirty-refill')?.addEventListener('click', async e => {
+        await controller.triggerTruncateRefill(Number(e.currentTarget.dataset.floor || 0));
+        render();
+      });
+      backdrop.querySelector('#arc-dirty-ignore')?.addEventListener('click', () => {
+        controller.dismissDirtyBanner();
+        render();
+      });
+      backdrop.querySelector('#arc-undo-delete')?.addEventListener('click', async () => {
+        await controller.undoLastDeleteTruncate();
+        render();
+      });
+      backdrop.querySelector('#arc-clear-errs')?.addEventListener('click', () => {
+        controller.clearVisibleErrors();
+        render();
+      });
+      backdrop.querySelector('#arc-copy-err-json')?.addEventListener('click', () => {
+        const errs = controller.getVisibleErrors();
+        navigator.clipboard?.writeText?.(JSON.stringify(errs[errs.length - 1], null, 2));
+      });
+      backdrop.querySelector('#arc-copy-all-errs')?.addEventListener('click', () => {
+        navigator.clipboard?.writeText?.(JSON.stringify(controller.getVisibleErrors(), null, 2));
+      });
+      backdrop.querySelector('#arc-purge-m0')?.addEventListener('click', async () => {
+        await controller.purgeLegacyMetadata();
+        render();
+      });
+
+      // Tab 1 handlers
+      backdrop.querySelector('#arc-save-all-cfg')?.addEventListener('click', () => {
+        const channel = backdrop.querySelector('#arc-api-channel')?.value || 'direct';
+        const modelOrProfile = backdrop.querySelector('#arc-api-model')?.value || '';
+        const useSame = Boolean(backdrop.querySelector('#arc-obs-same')?.checked);
+        controller.updateSettings({
+          enabled: Boolean(backdrop.querySelector('#arc-cfg-enabled')?.checked),
+          readMode: backdrop.querySelector('#arc-cfg-readmode')?.value || 'hybrid_subagent',
+          budgetPreset: backdrop.querySelector('#arc-cfg-budget')?.value || 'standard',
+          customBudgetTokens: Number(backdrop.querySelector('#arc-cfg-custom-budget')?.value) || 18000,
+          subagentGateMode: backdrop.querySelector('#arc-cfg-gate')?.value || 'auto',
+          useNativeRegex: Boolean(backdrop.querySelector('#arc-cfg-native-regex')?.checked),
+          apiConfig: {
+            channel,
+            baseUrl: backdrop.querySelector('#arc-api-url')?.value?.trim() || '',
+            apiKey: backdrop.querySelector('#arc-api-key')?.value?.trim() || '',
+            ...(channel === 'profile' ? { profileId: modelOrProfile } : { model: modelOrProfile }),
+          },
+          observerApiConfig: {
+            useSameAsMain: useSame,
+            ...(!useSame ? {
+              baseUrl: backdrop.querySelector('#arc-obs-url')?.value?.trim() || '',
+              apiKey: backdrop.querySelector('#arc-obs-key')?.value?.trim() || '',
+              model: backdrop.querySelector('#arc-obs-model')?.value?.trim() || '',
+            } : {}),
+          },
+          decisionRouterConfig: {
+            enabled: Boolean(backdrop.querySelector('#arc-dr-enabled')?.checked),
+            strictHaltOnError: Boolean(backdrop.querySelector('#arc-dr-strict')?.checked),
+            baseUrl: backdrop.querySelector('#arc-dr-url')?.value?.trim() || '',
+            model: backdrop.querySelector('#arc-dr-model')?.value?.trim() || '',
+            apiKey: backdrop.querySelector('#arc-dr-key')?.value?.trim() || '',
+          },
+          embeddingRecallConfig: {
+            enabled: Boolean(backdrop.querySelector('#arc-emb-enabled')?.checked),
+            strictHaltOnError: Boolean(backdrop.querySelector('#arc-emb-strict')?.checked),
+            baseUrl: backdrop.querySelector('#arc-emb-url')?.value?.trim() || '',
+            model: backdrop.querySelector('#arc-emb-model')?.value?.trim() || '',
+            apiKey: backdrop.querySelector('#arc-emb-key')?.value?.trim() || '',
+          },
+        });
+        render();
+      });
+
+      backdrop.querySelector('#arc-obs-same')?.addEventListener('change', e => {
+        controller.updateSettings({ observerApiConfig: { useSameAsMain: Boolean(e.target.checked) } });
+        render();
+      });
+      backdrop.querySelector('#arc-fetch-models')?.addEventListener('click', async () => {
+        const msg = backdrop.querySelector('#arc-main-api-msg');
+        try {
+          const models = await controller.fetchSlotModels('main');
+          if (msg) msg.textContent = `拉取成功: ${models.slice(0, 6).join(', ')}`;
+        } catch (err) {
+          if (msg) msg.textContent = `拉取失败: ${err.message}`;
+        }
+      });
+      backdrop.querySelector('#arc-test-main-api')?.addEventListener('click', async () => {
+        const msg = backdrop.querySelector('#arc-main-api-msg');
+        const res = await controller.testSlotConnection('main');
+        if (msg) msg.textContent = res.ok ? `✅ 连接正常 (${res.latencyMs}ms)` : `❌ 失败: ${res.error}`;
+      });
+      backdrop.querySelector('#arc-test-dr')?.addEventListener('click', async () => {
+        const res = await controller.testSlotConnection('decision_router');
+        alert(res.ok ? `决策槽正常 (${res.latencyMs}ms)` : `决策槽失败: ${res.error?.message || res.error || '未知错误'}`);
+        render();
+      });
+      backdrop.querySelector('#arc-test-emb')?.addEventListener('click', async () => {
+        const res = await controller.testSlotConnection('embedding_recall');
+        alert(res.ok ? `向量槽正常 (${res.latencyMs}ms)` : `向量槽失败: ${res.error?.message || res.error || '未知错误'}`);
+        render();
+      });
+      backdrop.querySelector('#arc-run-backfill')?.addEventListener('click', async () => {
+        await controller.runBackfill({ batchSize: 6 });
+        render();
+      });
+      backdrop.querySelector('#arc-toggle-pause')?.addEventListener('click', () => {
+        if (controller.getRuntimeStatus().backfillPaused) controller.resumeBackfill();
+        else controller.pauseBackfill();
+        render();
+      });
+      backdrop.querySelector('#arc-do-refill')?.addEventListener('click', async () => {
+        const f = Number(backdrop.querySelector('#arc-refill-floor')?.value || 0);
+        await controller.triggerTruncateRefill(f);
+        render();
+      });
+      backdrop.querySelector('#arc-run-selfcheck')?.addEventListener('click', async () => {
+        hostCheckOutput = await controller.runHostSelfCheck();
+        render();
+      });
+
+      // Tab 2 handlers
+      backdrop.querySelector('#arc-obs-floor')?.addEventListener('input', e => { obsFloorFilter = e.target.value; render(); });
+      backdrop.querySelector('#arc-obs-cat')?.addEventListener('change', e => { obsCatFilter = e.target.value; render(); });
+      backdrop.querySelector('#arc-obs-frame')?.addEventListener('change', e => { obsFrameFilter = e.target.value; render(); });
+      backdrop.querySelector('#arc-obs-known')?.addEventListener('input', e => { obsKnownFilter = e.target.value; render(); });
+      backdrop.querySelector('#arc-add-obs')?.addEventListener('click', async () => {
+        const cur = controller.getActiveLedger();
+        if (!cur) return;
+        cur.observations.push({
+          id: generateShortUid('obs_m'),
+          sourceFloor: Math.max(0, cur.lastArchivedFloor),
+          category: 'event',
+          frame: 'present',
+          fact: '手动新增观察事实（点击编辑）',
+          knownBy: ['user'],
+          pinned: true,
+          userLocked: true,
+          verifiedQuotes: [],
+        });
+        await controller.saveActiveLedger({ immediate: true });
+        render();
+      });
+      backdrop.querySelectorAll('.arc-obs-edit').forEach(inp => {
+        inp.addEventListener('change', async () => {
+          const cur = controller.getActiveLedger();
+          const item = cur?.observations?.find(o => o.id === inp.dataset.id);
+          if (item) {
+            item.fact = inp.value;
+            item.userLocked = true;
+            await controller.saveActiveLedger({ immediate: false });
+          }
+        });
+      });
+      backdrop.querySelectorAll('.arc-obs-pin').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const cur = controller.getActiveLedger();
+          const item = cur?.observations?.find(o => o.id === btn.dataset.id);
+          if (item) {
+            item.pinned = !item.pinned;
+            await controller.saveActiveLedger({ immediate: false });
+            render();
+          }
+        });
+      });
+      backdrop.querySelectorAll('.arc-obs-lock').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const cur = controller.getActiveLedger();
+          const item = cur?.observations?.find(o => o.id === btn.dataset.id);
+          if (item) {
+            item.userLocked = !item.userLocked;
+            await controller.saveActiveLedger({ immediate: false });
+            render();
+          }
+        });
+      });
+      backdrop.querySelectorAll('.arc-obs-refill').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          await controller.triggerTruncateRefill(Number(btn.dataset.floor || 0));
+          render();
+        });
+      });
+
+      // Tab 3 handlers
+      backdrop.querySelector('#arc-do-merge-peer')?.addEventListener('click', async () => {
+        const src = backdrop.querySelector('#arc-merge-src')?.value;
+        const dst = backdrop.querySelector('#arc-merge-dst')?.value;
+        const cur = controller.getActiveLedger();
+        if (cur && src && dst && src !== dst) {
+          mergePeerAliases(cur, src, dst);
+          await controller.saveActiveLedger({ immediate: true });
+          render();
+        }
+      });
+      backdrop.querySelectorAll('.arc-peer-tier').forEach(sel => {
+        sel.addEventListener('change', async () => {
+          const cur = controller.getActiveLedger();
+          if (cur) {
+            setEntityFieldLock(cur, 'peer', sel.dataset.id, 'tier', sel.value, { lock: true });
+            await controller.saveActiveLedger({ immediate: false });
+            render();
+          }
+        });
+      });
+      backdrop.querySelectorAll('.arc-peer-mask').forEach(inp => {
+        inp.addEventListener('change', async () => {
+          const cur = controller.getActiveLedger();
+          if (cur) {
+            setEntityFieldLock(cur, 'peer', inp.dataset.id, 'surfaceMask', inp.value, { lock: true });
+            await controller.saveActiveLedger({ immediate: false });
+          }
+        });
+      });
+      backdrop.querySelectorAll('.arc-peer-desire').forEach(inp => {
+        inp.addEventListener('change', async () => {
+          const cur = controller.getActiveLedger();
+          if (cur) {
+            setEntityFieldLock(cur, 'peer', inp.dataset.id, 'coreDesire', inp.value, { lock: true });
+            await controller.saveActiveLedger({ immediate: false });
+          }
+        });
+      });
+      backdrop.querySelectorAll('.arc-peer-lock').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const cur = controller.getActiveLedger();
+          const p = cur?.peers?.[btn.dataset.id];
+          if (p) {
+            p.userLocked = !p.userLocked;
+            await controller.saveActiveLedger({ immediate: false });
+            render();
+          }
+        });
+      });
+      backdrop.querySelectorAll('.arc-rel-label').forEach(inp => {
+        inp.addEventListener('change', async () => {
+          const cur = controller.getActiveLedger();
+          if (cur) {
+            setEntityFieldLock(cur, 'relation', inp.dataset.id, 'label', inp.value, { lock: true });
+            await controller.saveActiveLedger({ immediate: false });
+          }
+        });
+      });
+      backdrop.querySelectorAll('.arc-rel-lock').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const cur = controller.getActiveLedger();
+          const r = cur?.relations?.find(x => x.id === btn.dataset.id);
+          if (r) {
+            r.userLocked = !r.userLocked;
+            await controller.saveActiveLedger({ immediate: false });
+            render();
+          }
+        });
+      });
+
+      // Tab 4 handlers
+      backdrop.querySelector('#arc-add-thread')?.addEventListener('click', async () => {
+        const cur = controller.getActiveLedger();
+        if (!cur) return;
+        cur.threads.push({
+          id: generateShortUid('th_m'),
+          kind: 'promise',
+          summary: '新埋入的伏笔 / 未完之事',
+          triggerCondition: '两人独处时触发',
+          status: 'open',
+          owners: ['user'],
+          sourceFloor: Math.max(0, cur.lastArchivedFloor),
+          userLocked: true,
+        });
+        await controller.saveActiveLedger({ immediate: true });
+        render();
+      });
+      backdrop.querySelectorAll('.arc-th-status').forEach(sel => {
+        sel.addEventListener('change', async () => {
+          const cur = controller.getActiveLedger();
+          const t = cur?.threads?.find(x => x.id === sel.dataset.id);
+          if (t) {
+            t.status = sel.value;
+            t.userLocked = true;
+            await controller.saveActiveLedger({ immediate: false });
+            render();
+          }
+        });
+      });
+      backdrop.querySelectorAll('.arc-th-lock').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const cur = controller.getActiveLedger();
+          const t = cur?.threads?.find(x => x.id === btn.dataset.id);
+          if (t) {
+            t.userLocked = !t.userLocked;
+            await controller.saveActiveLedger({ immediate: false });
+            render();
+          }
+        });
+      });
+
+      // Tab 5 handlers
+      backdrop.querySelector('#arc-wizard-propose')?.addEventListener('click', async () => {
+        const userRequest = backdrop.querySelector('#arc-wizard-req')?.value?.trim() || '';
+        schemaWizardStatus = '⏳ 正在分析角色卡与需求并生成建表提案...';
+        render();
+        try {
+          schemaProposalDraft = await controller.runCardSchemaBootstrap({ userRequest });
+          schemaWizardStatus = '✅ 提案已生成，请预览下方 JSON 并确认应用。';
+        } catch (err) {
+          schemaWizardStatus = `❌ 提案生成失败: ${err.message}`;
+        }
+        render();
+      });
+      backdrop.querySelector('#arc-wizard-confirm-append')?.addEventListener('click', async () => {
+        if (!schemaProposalDraft) return;
+        await controller.confirmSchemaProposal(schemaProposalDraft, { mode: 'append' });
+        schemaProposalDraft = null;
+        schemaWizardStatus = '✅ 已追加应用至自定义表。';
+        render();
+      });
+      backdrop.querySelector('#arc-wizard-confirm-replace')?.addEventListener('click', async () => {
+        if (!schemaProposalDraft) return;
+        await controller.confirmSchemaProposal(schemaProposalDraft, { mode: 'replace' });
+        schemaProposalDraft = null;
+        schemaWizardStatus = '✅ 已替换应用至自定义表。';
+        render();
+      });
+      backdrop.querySelector('#arc-wizard-cancel')?.addEventListener('click', () => {
+        schemaProposalDraft = null;
+        render();
+      });
+      backdrop.querySelector('#arc-add-table')?.addEventListener('click', async () => {
+        const cur = controller.getActiveLedger();
+        if (!cur) return;
+        const tid = generateShortUid('tbl');
+        upsertCustomTableSchema(cur, {
+          id: tid,
+          name: '自定义记录表',
+          primaryKey: 'name',
+          columns: [
+            { key: 'name', label: '名称' },
+            { key: 'status', label: '状态' },
+            { key: 'note', label: '备注' },
+          ],
+        });
+        await controller.saveActiveLedger({ immediate: true });
+        render();
+      });
+      backdrop.querySelector('#arc-tpl-export')?.addEventListener('click', () => {
+        const cur = controller.getActiveLedger();
+        if (!cur) return;
+        const json = exportTableTemplates(cur);
+        navigator.clipboard?.writeText?.(json);
+        schemaWizardStatus = '✅ 表模板 JSON 已复制到剪贴板。';
+        render();
+      });
+      backdrop.querySelector('#arc-tpl-import')?.addEventListener('click', async () => {
+        const cur = controller.getActiveLedger();
+        if (!cur) return;
+        const raw = prompt('请粘贴表模板 JSON：');
+        if (!raw) return;
+        try {
+          importTableTemplates(cur, raw, { mode: 'append' });
+          await controller.saveActiveLedger({ immediate: true });
+          schemaWizardStatus = '✅ 表模板导入成功。';
+        } catch (err) {
+          schemaWizardStatus = `❌ 导入失败: ${err.message}`;
+        }
+        render();
+      });
+      backdrop.querySelectorAll('.arc-tbl-add-row').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const cur = controller.getActiveLedger();
+          if (!cur) return;
+          upsertCustomTableRow(cur, btn.dataset.tid, {
+            id: generateShortUid('row'),
+            cells: { name: '新条目' },
+          });
+          await controller.saveActiveLedger({ immediate: false });
+          render();
+        });
+      });
+      backdrop.querySelectorAll('.arc-tbl-del').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const cur = controller.getActiveLedger();
+          if (!cur) return;
+          deleteCustomTableSchema(cur, btn.dataset.tid);
+          await controller.saveActiveLedger({ immediate: true });
+          render();
+        });
+      });
+      backdrop.querySelectorAll('.arc-tbl-cell').forEach(inp => {
+        inp.addEventListener('change', async () => {
+          const cur = controller.getActiveLedger();
+          const tbl = cur?.customTables?.[inp.dataset.tid];
+          const row = tbl?.rows?.find(r => r.id === inp.dataset.rid);
+          if (row) {
+            row.cells = row.cells || {};
+            row.cells[inp.dataset.col] = inp.value;
+            row.userLocked = true;
+            await controller.saveActiveLedger({ immediate: false });
+          }
+        });
+      });
+      backdrop.querySelectorAll('.arc-tbl-row-lock').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const cur = controller.getActiveLedger();
+          const tbl = cur?.customTables?.[btn.dataset.tid];
+          const row = tbl?.rows?.find(r => r.id === btn.dataset.rid);
+          if (row) {
+            row.userLocked = !row.userLocked;
+            await controller.saveActiveLedger({ immediate: false });
+            render();
+          }
+        });
+      });
+
+      // Tab 6 handlers
+      backdrop.querySelector('#arc-refresh-static')?.addEventListener('click', async () => {
+        await controller.refreshStaticPrefix();
+        render();
+      });
+    };
+
+    render();
+    document.body.appendChild(backdrop);
   }
 
-  if (event_types.GENERATION_STOPPED) {
-    eventSource.on(event_types.GENERATION_STOPPED, () => {
-      const liveCtx = getSTContext();
-      if (liveCtx?.chat) purgeEphemeralMessages(liveCtx.chat);
-      runtimeStatus.activeController?.abort();
-      updateTopbarBadge('idle', '已中止');
+  function mountTopbarBadge() {
+    if (document.getElementById('arc-ledger-topbar-badge')) return;
+    const badge = document.createElement('div');
+    badge.id = 'arc-ledger-topbar-badge';
+    badge.title = '打开弧光账本 v2 6页签工作台';
+    badge.innerHTML = `<span class="arc-dot"></span><span class="arc-badge-text">弧光账本 v2 · 就绪</span>`;
+    badge.addEventListener('click', () => {
+      void openWorkbenchModal();
     });
+
+    const host =
+      document.getElementById('top-settings-holder') ||
+      document.getElementById('extensionsMenu') ||
+      document.body;
+    host.appendChild(badge);
   }
 
-  refreshDerivedStateAndPrompt();
-}
+  function bindHostEvents() {
+    const ctx = globalThis?.SillyTavern?.getContext?.();
+    if (!ctx?.eventSource || !ctx?.event_types) return;
+    const ev = ctx.event_types;
+    if (ev.CHAT_CHANGED) {
+      ctx.eventSource.on(ev.CHAT_CHANGED, () => {
+        void controller.onChatChanged();
+      });
+    }
+    if (ev.GENERATION_STOPPED) {
+      ctx.eventSource.on(ev.GENERATION_STOPPED, () => {
+        controller.abortCurrentRecall();
+      });
+    }
+    for (const evtName of [ev.MESSAGE_SWIPED, ev.MESSAGE_DELETED, ev.MESSAGE_EDITED]) {
+      if (evtName) {
+        ctx.eventSource.on(evtName, () => {
+          const liveCtx = globalThis?.SillyTavern?.getContext?.();
+          const ledger = controller.getActiveLedger();
+          if (liveCtx && ledger && !liveCtx.groupId && Array.isArray(liveCtx.chat)) {
+            const cleaned = cleanChatRange(liveCtx.chat, 0, liveCtx.chat.length - 1, {
+              useNativeRegex: Boolean(controller.getSettings().useNativeRegex),
+            });
+            syncWaterlineWithChat(ledger, cleaned);
+          }
+        });
+      }
+    }
+  }
 
-async function awaitPendingArchivist() {
-  await Promise.allSettled(Array.from(pendingArchivistPromises));
-}
+  const bootstrapBrowser = () => {
+    mountTopbarBadge();
+    bindHostEvents();
+    void controller.onChatChanged();
+  };
 
-function resetRuntimeForTests() {
-  runtimeStatus.activeController?.abort();
-  for (const ac of archivistControllers) ac.abort();
-  archivistControllers.clear();
-  inFlightArchiveUids.clear();
-  pendingArchivistPromises.clear();
-  lastRetrievalSnapshot = null;
-  lastGroupTurnCache = { chatId: null, userBranchUid: null, retrieval: null };
-  lastCompiledSnapshot = { staticPrompt: '', dynamicPrompt: '', totalTokens: 0, budget: 1800 };
-}
-
-if (typeof document !== 'undefined') {
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => setTimeout(initExtension, 300));
+    document.addEventListener('DOMContentLoaded', bootstrapBrowser, { once: true });
   } else {
-    setTimeout(initExtension, 300);
+    bootstrapBrowser();
   }
 }
-
-export {
-  evaluateMemoryProbes,
-  initExtension,
-  triggerParallelArchivist,
-  refreshDerivedStateAndPrompt,
-  awaitPendingArchivist,
-  resetRuntimeForTests,
-  validateImportedLedgerPack,
-};

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>弧光账本 · ArcLedger 独立交互沙盒 Demo</title>
+  <title>弧光账本 · ArcLedger v2.0 独立可视化沙盒</title>
   <link rel="stylesheet" href="./style.css" />
   <style>
     body {
@@ -11,20 +11,29 @@
       background: #090d16;
       color: #e2e8f0;
       font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
-      padding: 20px;
+      padding: 18px;
+    }
+    .sandbox-header {
+      max-width: 1180px;
+      margin: 0 auto 14px auto;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
     }
     .sandbox-wrap {
-      max-width: 1120px;
+      max-width: 1180px;
       margin: 0 auto;
       display: grid;
-      grid-template-columns: 1.15fr 0.85fr;
-      gap: 18px;
+      grid-template-columns: 1.08fr 0.92fr;
+      gap: 16px;
     }
     .panel {
       background: #111827;
       border: 1px solid rgba(148, 163, 184, 0.22);
       border-radius: 10px;
-      padding: 16px;
+      padding: 14px;
     }
     .chat-floor {
       background: #1e293b;
@@ -36,67 +45,131 @@
     .chat-floor-hdr {
       display: flex;
       justify-content: space-between;
+      align-items: center;
       font-size: 12px;
       color: #94a3b8;
       margin-bottom: 6px;
     }
-    pre.prompt-box {
-      background: #090d16;
-      border: 1px solid rgba(99, 102, 241, 0.35);
-      border-radius: 8px;
-      padding: 10px;
-      font-size: 12px;
-      white-space: pre-wrap;
-      color: #cbd5e1;
-      max-height: 280px;
-      overflow-y: auto;
+    @media (max-width: 860px) {
+      .sandbox-wrap { grid-template-columns: 1fr; }
     }
   </style>
 </head>
 <body>
-  <div id="top-settings-holder" style="max-width:1120px;margin:0 auto 14px auto;display:flex;justify-content:space-between;align-items:center;">
+  <div id="top-settings-holder" class="sandbox-header">
     <div>
-      <strong style="font-size:18px;">📖 弧光账本 (ArcLedger v0.5.2) — 独立可视化交互沙盒</strong>
-      <div style="font-size:12px;color:#94a3b8;margin-top:2px;">点击右上角「弧光账本」徽章可打开完整 6 页签前端查表/改表工作台；下方可直接测试切 Swipe、删中间楼层实时折叠效果。</div>
+      <strong style="font-size:18px;">📖 弧光账本 (ArcLedger v2.0) — 6页签工作台 & 三模式独立交互沙盒</strong>
+      <div style="font-size:12px;color:#94a3b8;margin-top:3px;">
+        点击右上角「弧光账本 v2」徽章打开完整 6 页签工作台；可在下方一键切换 Mode 1 / 2 / 3、触发模拟发送、切 Swipe、删楼或测试群聊休眠。
+      </div>
     </div>
   </div>
 
   <div class="sandbox-wrap">
     <div class="panel">
       <div class="arc-toolbar">
-        <strong>💬 模拟酒馆聊天流（含多分支 Swipe 与中间删楼测试）</strong>
-        <button class="arc-btn primary" id="btn-reset-demo">🔄 重置演示剧情</button>
+        <strong>💬 模拟酒馆单卡聊天流 (含 MVU 状态 + 多分支 Swipe)</strong>
+        <button class="arc-btn primary" id="btn-run-turn">🚀 模拟发送一轮 (触发拦截器)</button>
+        <button class="arc-btn" id="btn-toggle-group">👥 切换群聊休眠测试</button>
+        <button class="arc-btn" id="btn-reset-demo">🔄 重置沙盒</button>
+      </div>
+      <div class="arc-toolbar">
+        <span class="arc-muted">快速切换读取模式：</span>
+        <button class="arc-btn" data-mode="pure_wide_prefix">Mode 1 纯宽前缀</button>
+        <button class="arc-btn primary" data-mode="hybrid_subagent">Mode 2 混合子代理</button>
+        <button class="arc-btn" data-mode="native_main_tools">Mode 3 主模型原生工具</button>
       </div>
       <div id="chat-list"></div>
     </div>
 
     <div class="panel">
-      <strong>⚡ 实时派生折叠结果 & 注入主模型预览（0ms 同步）</strong>
-      <div id="metrics-bar" style="margin:8px 0;font-size:12px;color:#a5b4fc;"></div>
-      <div style="font-size:12px;font-weight:600;margin-top:8px;">常驻槽 (arc_static)</div>
-      <pre class="prompt-box" id="out-static"></pre>
-      <div style="font-size:12px;font-weight:600;margin-top:8px;">@D1 近因场记槽 (arc_dynamic)</div>
-      <pre class="prompt-box" id="out-dynamic"></pre>
+      <div class="arc-card-title">
+        <span>⚡ 实时注入槽预览 & 运行态诊断</span>
+        <span id="mode-badge" class="arc-tag">hybrid_subagent</span>
+      </div>
+      <div id="metrics-bar" class="arc-muted" style="margin-bottom:8px;"></div>
+      <div style="font-size:12px;font-weight:600;margin-top:6px;margin-bottom:4px;">冻结宽前缀槽 (arc_ledger_static)</div>
+      <pre class="arc-pre" id="out-static">(尚未触发)</pre>
+      <div style="font-size:12px;font-weight:600;margin-top:10px;margin-bottom:4px;">易变动态注入槽 (@D1 · arc_ledger_dynamic)</div>
+      <pre class="arc-pre" id="out-dynamic">(尚未触发)</pre>
     </div>
   </div>
 
   <script type="module">
-    import { createEmptyLedgerStore, buildVisiblePath, foldState } from './src/fold-engine.js';
-    import { compileMemoryPrompts } from './src/compiler.js';
-    import { localRetrieve } from './src/local-search.js';
-    import { ensureBranchKey } from './src/message-key.js';
+    import { applyObserverDelta } from './src/ledger-store.js';
 
-    // Boot mock SillyTavern host context so index.js mounts its full workbench modal natively!
     const listeners = {};
+    const registeredTools = new Map();
+
+    // Mock secondary API fetch so Mode 2 subagent & AI schema wizard work offline in demo.html
+    const originalFetch = window.fetch.bind(window);
+    window.fetch = async (url, opts) => {
+      const urlStr = String(url);
+      if (urlStr.includes('mock-arcledger.local')) {
+        const body = opts?.body ? JSON.parse(opts.body) : {};
+        const sys = body.messages?.[0]?.content || '';
+        if (urlStr.endsWith('/models')) {
+          return new Response(JSON.stringify({ data: [{ id: 'mock-gpt-4o-mini' }, { id: 'mock-deepseek-chat' }] }), { status: 200 });
+        }
+        if (sys.includes('schema') || sys.includes('建表') || sys.includes('table')) {
+          return new Response(JSON.stringify({
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  tables: [{
+                    id: 'sect_arts',
+                    name: '宗门功法与境界表',
+                    primaryKey: 'name',
+                    columns: [
+                      { key: 'name', label: '功法名称' },
+                      { key: 'realm', label: '当前境界' },
+                      { key: 'owner', label: '持有者' },
+                    ],
+                  }],
+                  initialPeers: [],
+                }),
+              },
+            }],
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                items: [
+                  {
+                    summary: '苏清寒袖中滑落半封火漆密信，尚未拆阅，且她约定雨停后同赴东海看日出。',
+                    sourceObsIds: ['obs_demo_2'],
+                  },
+                ],
+              }),
+            },
+          }],
+        }), { status: 200 });
+      }
+      return originalFetch(url, opts);
+    };
+
     const mockCtx = {
-      chatId: 'demo_chat_01',
+      chatId: 'demo_v2_chat_01',
       characterId: 0,
+      groupId: null,
       name1: '陆沉',
       name2: '苏清寒',
       maxContext: 32000,
-      characters: [{ name: '苏清寒', description: '外冷内热的剑宗师姐' }],
+      characters: [{
+        name: '苏清寒',
+        description: '外冷内热的剑宗师姐，身负宗门秘卷与旧伤。',
+      }],
       extensionSettings: {},
-      chatMetadata: {},
+      chatMetadata: {
+        variables: {
+          stat_data: {
+            苏清寒: { 好感度: 42, 剑意: 88 },
+            当前地点: '荒山破庙',
+          },
+        },
+      },
       chat: [],
       event_types: {
         CHAT_CHANGED: 'chat_changed',
@@ -114,19 +187,23 @@
         if (key === 'arc_ledger_static') document.getElementById('out-static').textContent = val || '(空)';
         if (key === 'arc_ledger_dynamic') document.getElementById('out-dynamic').textContent = val || '(空)';
       },
+      isToolCallingSupported() { return true; },
+      registerFunctionTool(tool) { registeredTools.set(tool.name, tool); },
+      unregisterFunctionTool(name) { registeredTools.delete(name); },
       saveSettingsDebounced() {},
-      async saveMetadata() { renderSandbox(); },
+      async saveMetadata() {},
     };
+
     globalThis.SillyTavern = { getContext: () => mockCtx };
 
-    function seedDemoData() {
-      const store = createEmptyLedgerStore('romance');
-      const chat = [
+    function seedMockChat() {
+      mockCtx.groupId = null;
+      mockCtx.chat = [
         {
           name: '苏清寒',
           is_user: false,
           swipe_id: 0,
-          swipes: ['山雨欲来，破庙外风声鹤唳。苏清寒握紧长剑立在门边，冷淡地瞥了你一眼：“别靠太近，各走各的路。”'],
+          swipes: ['山雨欲来，破庙外风声鹤唳。苏清寒握紧长剑立在门边，冷淡瞥你一眼：“别靠太近，各走各的路。”'],
         },
         {
           name: '陆沉',
@@ -139,132 +216,95 @@
           is_user: false,
           swipe_id: 0,
           swipes: [
-            '她怔了片刻，终究接过外袍低声道：“披着只是权宜之计……等雨停了，我陪你去东海看一次日出，算还你人情。”正说着，她袖中滑落半封火漆密信，刚想拆开却被门外雷声惊断。',
-            '她冷着脸把外袍扔回你怀里：“不必假惺惺，我苏清寒从不欠外人人情！”两人气氛降至冰点。',
+            '她接过外袍低声道：“披着只是权宜之计……等雨停了，我陪你去东海看一次日出。”袖中滑落半封火漆密信。',
+            '她冷着脸把外袍扔回：“不必假惺惺，我苏清寒从不欠外人人情！”',
           ],
         },
         {
           name: '陆沉',
           is_user: true,
           swipe_id: 0,
-          swipes: ['现在只剩我们两个人了，外面雨也小了，你袖子里刚才掉出来的那封信不看看吗？'],
+          swipes: ['现在只剩我们两个人了，你袖子里刚才掉出来的那封密信不看看吗？'],
         },
       ];
+    }
 
-      const k0 = ensureBranchKey(chat[0], 0);
-      const k2s0 = ensureBranchKey(chat[2], 0);
-      const k2s1 = ensureBranchKey(chat[2], 1);
+    seedMockChat();
+    await import('./index.js');
 
-      store.bootstrapped = true;
-      store.bootstrapOp = {
-        characters: [{
-          id: 'char_su',
+    const ctrl = window.__arcLedgerController;
+    ctrl.updateSettings({
+      readMode: 'hybrid_subagent',
+      subagentGateMode: 'always',
+      apiConfig: {
+        channel: 'direct',
+        baseUrl: 'https://mock-arcledger.local/v1',
+        apiKey: 'demo-key',
+        model: 'mock-gpt-4o-mini',
+      },
+    });
+
+    async function seedLedger() {
+      await ctrl.onChatChanged();
+      const ledger = ctrl.getActiveLedger();
+      if (!ledger) return;
+      applyObserverDelta(ledger, 0, {
+        observations: [{
+          id: 'obs_demo_0',
+          category: 'event',
+          frame: 'present',
+          fact: '暴雨夜两人在荒山破庙避雨初遇，苏清寒戒备疏离。',
+          knownBy: ['peer_su', 'user'],
+          pinned: true,
+          verifiedQuotes: [{ speaker: 'peer_su', text: '别靠太近，各走各的路。', verified: true }],
+        }],
+        peers: [{
+          id: 'peer_su',
           name: '苏清寒',
           aliases: ['清寒', '苏师姐'],
-          in_scene: true,
-          mask: '清冷疏离、嘴硬不肯轻易示弱',
-          desire: '渴望被真诚对待却害怕亏欠他人',
-          address_terms: ['你', '喂'],
-          shared_dynamics: ['嘴上嫌弃但不会真把你赶进雨里'],
-          stages: [{ label: '初遇戒备', from_event: 'evt_init', summary: '破庙避雨初识' }],
+          tier: 'core',
+          surfaceMask: '清冷疏离、嘴硬不示弱',
+          coreDesire: '渴望被真诚对待却害怕亏欠',
+          inScene: true,
         }],
-        new_events: [{
-          id: 'evt_init',
-          category: '情感互动',
-          floor_hint: 0,
-          summary: '暴雨夜两人在荒山破庙偶遇避雨，苏清寒保持戒备。',
-          actors: ['苏清寒', '陆沉'],
-          known_by: ['苏清寒', '陆沉'],
-          quotes: [{ branchUid: k0.branchUid, speaker: '苏清寒', text: '别靠太近，各走各的路。', verified: true }],
-          cues: { entities: ['破庙', '长剑'], motifs: ['初遇戒备'] },
-          importance: 4,
-          pinned: true,
-        }],
-      };
+        sceneState: { storyTime: '暴雨夜', location: '荒山破庙', presentPeers: ['peer_su', 'user'], atmosphere: '微凉紧张' },
+      }, { floorFingerprint: { len: mockCtx.chat[0].swipes[0].length, hash: 'f0' } });
 
-      // Branch 0 of Floor #2: Warm thaw + Promise + Unfinished letter hook!
-      store.ops[k2s0.branchUid] = {
-        createdAt: Date.now(),
-        baseCleanText: k2s0.cleanText,
-        new_events: [{
-          id: 'evt_coat_promise',
-          category: '约定契约',
-          floor_hint: 2,
-          summary: '苏清寒收下陆沉让出的外袍，主动约定雨停后陪他去东海看日出还人情。',
-          actors: ['苏清寒', '陆沉'],
-          known_by: ['苏清寒', '陆沉'],
-          quotes: [{ branchUid: k2s0.branchUid, speaker: '苏清寒', text: '等雨停了，我陪你去东海看一次日出，算还你人情。', verified: true }],
-          cues: { entities: ['外袍', '东海日出', '火漆密信'], motifs: ['嘴硬心软', '立下约定'] },
-          importance: 5,
+      applyObserverDelta(ledger, 2, {
+        observations: [{
+          id: 'obs_demo_2',
+          category: 'promise',
+          frame: 'present',
+          fact: '苏清寒收下外袍约定雨停后同赴东海看日出，袖中滑落半封火漆密信未拆。',
+          knownBy: ['peer_su', 'user'],
+          verifiedQuotes: [{ speaker: 'peer_su', text: '等雨停了，我陪你去东海看一次日出。', verified: true }],
         }],
-        new_threads: [{
+        threads: [{
           id: 'th_letter',
-          kind: 'unfinished_action',
-          owners: ['苏清寒'],
-          opened_by: 'evt_coat_promise',
-          importance: 4,
-          context: '苏清寒袖中滑落半封火漆密信，刚准备拆阅便被惊雷打断未能看完',
-          resolve_condition: '两人独处且气氛安稳或被提及密信时',
+          kind: 'mystery',
+          summary: '苏清寒袖中滑落的火漆密信尚未拆阅',
+          triggerCondition: '两人独处或被主动提起密信时',
           status: 'armed',
+          owners: ['peer_su'],
         }],
-        characters: [{
-          id: 'char_su',
-          name: '苏清寒',
-          new_stage: { label: '防线松动·暗记人情', from_event: 'evt_coat_promise', summary: '因外袍之举态度软化' },
-          shared_dynamics: ['受人恩惠必嘴硬找借口回报'],
+        relations: [{
+          fromId: 'peer_su',
+          toId: 'user',
+          label: '防线松动·暗记人情',
+          surfaceAttitude: '嘴硬称披外袍只是权宜之计',
+          innerAttitude: '暗自记下陆沉挡风与让袍的照顾',
         }],
-      };
-
-      // Branch 1 of Floor #2: Rejection & Emotional Knot!
-      store.ops[k2s1.branchUid] = {
-        createdAt: Date.now(),
-        baseCleanText: k2s1.cleanText,
-        new_events: [{
-          id: 'evt_reject_coat',
-          category: '冲突变故',
-          floor_hint: 2,
-          summary: '苏清寒抗拒好意将外袍扔回，两人陷入僵局。',
-          actors: ['苏清寒', '陆沉'],
-          known_by: ['苏清寒', '陆沉'],
-          quotes: [{ branchUid: k2s1.branchUid, speaker: '苏清寒', text: '不必假惺惺，我苏清寒从不欠外人人情！', verified: true }],
-          cues: { entities: ['外袍'], motifs: ['防备抗拒'] },
-          importance: 4,
-        }],
-        new_threads: [{
-          id: 'th_cold_knot',
-          kind: 'emotional_knot',
-          owners: ['苏清寒', '陆沉'],
-          opened_by: 'evt_reject_coat',
-          importance: 4,
-          context: '因扔回外袍导致气氛僵冷，苏清寒暗自紧绷戒备未消',
-          resolve_condition: '双方打破沉默化解敌意前持续存在',
-          status: 'open',
-        }],
-        characters: [{
-          id: 'char_su',
-          name: '苏清寒',
-          new_stage: { label: '尖锐抗拒', from_event: 'evt_reject_coat', summary: '拒绝示好，气氛冰封' },
-        }],
-      };
-
-      mockCtx.chat = chat;
-      mockCtx.chatMetadata.arcLedger = store;
+      }, { floorFingerprint: { len: mockCtx.chat[2].swipes[0].length, hash: 'f2' } });
     }
 
     function renderSandbox() {
-      const t0 = performance.now();
-      const store = mockCtx.chatMetadata.arcLedger;
-      const path = buildVisiblePath(mockCtx.chat);
-      const derived = foldState(path, store);
-      const latestText = path[path.length - 1]?.cleanText || '';
-      const ret = localRetrieve(latestText, derived);
-      const compiled = compileMemoryPrompts({ state: derived, retrieval: ret, store, tokenBudget: 1800 });
-      const elapsed = (performance.now() - t0).toFixed(2);
-
+      const st = ctrl.getRuntimeStatus();
+      const snap = ctrl.getLastCompiledSnapshot();
+      document.getElementById('mode-badge').textContent = st.sleeping
+        ? 'SLEEPING (群聊)'
+        : `${st.effectiveReadMode} ${st.nativeToolsActive ? `(原生工具:${registeredTools.size})` : ''}`;
       document.getElementById('metrics-bar').textContent =
-        `实时折叠耗时: ${elapsed} ms | 当前事件数: ${derived.events.length} | 活跃线程/心结: ${derived.threads.filter(t => t.status !== 'resolved').length} | 注入估算: ${compiled.totalTokens} / ${compiled.budget} tokens`;
-      document.getElementById('out-static').textContent = compiled.staticPrompt || '(空)';
-      document.getElementById('out-dynamic').textContent = compiled.dynamicPrompt || '(空)';
+        `状态: ${st.label} | 静态前缀: ${snap.staticTokens}t (复用 ${snap.reusedTurns} 轮) | 动态注入: ${snap.dynamicTokens}t | 脏楼层: ${st.dirtyFloors.join(',') || '无'}`;
 
       const listEl = document.getElementById('chat-list');
       listEl.innerHTML = mockCtx.chat.map((m, idx) => {
@@ -276,8 +316,8 @@
             <div class="chat-floor-hdr">
               <span><strong>#${idx}楼 · ${m.name}</strong> ${swipesCount > 1 ? `<span class="arc-tag warn">Swipe ${currSwipe + 1}/${swipesCount}</span>` : ''}</span>
               <span style="display:flex;gap:6px;">
-                ${swipesCount > 1 ? `<button class="arc-btn btn-swipe" data-idx="${idx}">⇄ 切换平行 Swipe 分支</button>` : ''}
-                ${idx > 0 ? `<button class="arc-btn danger btn-del" data-idx="${idx}">🗑️ 删除此楼</button>` : ''}
+                ${swipesCount > 1 ? `<button class="arc-btn btn-swipe" data-idx="${idx}">⇄ 切换 Swipe</button>` : ''}
+                ${idx > 0 ? `<button class="arc-btn danger btn-del" data-idx="${idx}">🗑️ 删楼</button>` : ''}
               </span>
             </div>
             <div style="font-size:13px;line-height:1.55;">${txt}</div>
@@ -288,30 +328,47 @@
       listEl.querySelectorAll('.btn-swipe').forEach(btn => {
         btn.onclick = () => {
           const i = Number(btn.dataset.idx);
-          const msg = mockCtx.chat[i];
-          msg.swipe_id = ((msg.swipe_id ?? 0) + 1) % msg.swipes.length;
+          mockCtx.chat[i].swipe_id = ((mockCtx.chat[i].swipe_id ?? 0) + 1) % mockCtx.chat[i].swipes.length;
           mockCtx.eventSource.emit('message_swiped');
           renderSandbox();
         };
       });
       listEl.querySelectorAll('.btn-del').forEach(btn => {
         btn.onclick = () => {
-          const i = Number(btn.dataset.idx);
-          mockCtx.chat.splice(i, 1);
+          mockCtx.chat.splice(Number(btn.dataset.idx), 1);
           mockCtx.eventSource.emit('message_deleted');
           renderSandbox();
         };
       });
     }
 
-    seedDemoData();
-    await import('./index.js');
+    await seedLedger();
+    await window.arcLedgerGenerateInterceptor(mockCtx.chat, 32000, () => {}, 'normal');
     renderSandbox();
-    document.getElementById('btn-reset-demo').onclick = () => {
-      seedDemoData();
-      mockCtx.eventSource.emit('chat_changed');
+
+    document.getElementById('btn-run-turn').onclick = async () => {
+      await window.arcLedgerGenerateInterceptor(mockCtx.chat, 32000, () => {}, 'normal');
       renderSandbox();
     };
+    document.getElementById('btn-toggle-group').onclick = async () => {
+      mockCtx.groupId = mockCtx.groupId ? null : 'mock_group_88';
+      await ctrl.onChatChanged();
+      await window.arcLedgerGenerateInterceptor(mockCtx.chat, 32000, () => {}, 'normal');
+      renderSandbox();
+    };
+    document.getElementById('btn-reset-demo').onclick = async () => {
+      seedMockChat();
+      await seedLedger();
+      await window.arcLedgerGenerateInterceptor(mockCtx.chat, 32000, () => {}, 'normal');
+      renderSandbox();
+    };
+    document.querySelectorAll('[data-mode]').forEach(btn => {
+      btn.onclick = async () => {
+        ctrl.updateSettings({ readMode: btn.dataset.mode });
+        await window.arcLedgerGenerateInterceptor(mockCtx.chat, 32000, () => {}, 'normal');
+        renderSandbox();
+      };
+    });
   </script>
 </body>
 </html>
