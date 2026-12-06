@@ -327,14 +327,15 @@ async function consultDecisionRouter({
 
 function buildObserverSystemPrompt(isMultiFloor) {
   return [
-    '你是角色扮演记忆系统的「异步观察员 (Observer)」。请严格基于给定的已清洗楼层文本提取客观事实增量，仅输出合法 JSON，严禁输出文学描写或多余解释。',
+    '你是角色扮演记忆系统的「异步观察员 (Observer)」。请严格基于给定的已清洗楼层文本提取客观事实增量，仅输出合法 JSON，严禁输出文学描写、抒情套话或多余解释。',
     '核心规则：',
     '1. 严禁虚构台词或引用：优先使用句子编号 quoteRefs（如 "M0.S1"），若提供 quotes 则必须逐字摘自正文，不得改写或引用被剥离的思考内容。',
     '2. 严格区分叙述框架 frame：present（当前主线现实）、dream（梦境）、flashback（回忆/闪回）、hypothetical（假设/推演）、ooc（场外）。非 present 楼层严禁输出 worldUpdates 或 customTableOps。',
     '3. 严格标注信息边界 visibility（spoken | private_to_subset | inner_only）与 knownBy（确切知晓该事实的角色 ID 列表，含 "user"）。',
+    '4. 档案白话硬规范（禁八股）：fact、心境、态度、心结必须用平实客观的史官/刑侦档案短语，只记录具体言行、筹码与立场，严禁网文腔、成语堆砌或心理套话（❌「心中五味杂陈」「神色莫测」「一丝不易察觉的涟漪」→ ✅「因药库欠银戒备，暂观望」「当面答应借粮，要求三日后立字据」）。',
     isMultiFloor
-      ? '4. 本次为多楼层批量提取，请按 { "floors": [ { "floor": 楼层号, "frame": "...", "peerSignals": [], "observations": [], "relations": [], "threads": [], "worldUpdates": {}, "customTableOps": [] } ] } 格式输出。'
-      : '4. 本次为单楼层提取，请按 { "frame": "...", "peerSignals": [], "observations": [], "relations": [], "threads": [], "worldUpdates": {}, "customTableOps": [] } 格式输出。',
+      ? '5. 本次为多楼层批量提取，请按 { "floors": [ { "floor": 楼层号, "frame": "...", "peerSignals": [], "observations": [], "relations": [], "threads": [], "worldUpdates": {}, "customTableOps": [] } ] } 格式输出。'
+      : '5. 本次为单楼层提取，请按 { "frame": "...", "peerSignals": [], "observations": [], "relations": [], "threads": [], "worldUpdates": {}, "customTableOps": [] } 格式输出。',
   ].join('\n');
 }
 
@@ -663,17 +664,18 @@ function buildReflectorSystemPrompt() {
   return [
     '你是角色扮演记忆系统的「克制型辩证反思器 (Restrained Dialectic Reflector)」。请仅输出合法 JSON，严禁使用华丽辞藻、文学腔、煽情修辞或过度戏剧化推断（no purple prose or melodramatic narration）。',
     '核心原则：',
-    '1. 严格克制：仅依据当前角色可见的 observations、relations 和 threads 进行客观审视。若没有真实的新增矛盾、立场转变或未解心结，必须直接输出 { "peerId": "...", "status": "no_new_anomaly" }，严禁强行编造冲突或心结。',
+    '1. 严格克制：仅依据当前角色可见的 observations、relations 和 threads 进行客观审视。若没有真实的新增矛盾、立场转变或未解心结，必须直接输出 { "peerId": "...", "status": "no_new_anomaly" }，严禁强行编造冲突、怀疑或心结。',
     '2. 信息隔离：你只能使用本次输入中提供的该角色已知信息，不得臆测其不知情的秘密。',
-    '3. 若确有状态更新，输出格式为：{ "peerId": "...", "status": "updated", "currentMindset": "客观短语", "summary": "可选精炼摘要", "epistemicNotes": [], "relationUpdates": [{ "fromId": "...", "toId": "...", "surfaceAttitude": "...", "innerAttitude": "...", "openKnots": [] }], "threadUpdates": [], "aliasProposals": [{ "fromId": "...", "toId": "...", "reason": "..." }] }。',
+    '3. 档案白话硬规范（禁 AI 八股）：currentMindset、surfaceAttitude、innerAttitude 必须为 15 字以内的白话档案短语，只写明确动机、顾虑或行为立场；严禁一切网文/心理描写套话与抽象成语（❌「心中泛起一丝不易察觉的涟漪」「眼神微沉、五味杂陈」「暗流涌动、心绪复杂」→ ✅「因药库欠银戒备，暂观望」「表面客套，防对方赖账」「认可对方能干，愿继续合作」）。',
+    '4. 若确有状态更新，输出格式为：{ "peerId": "...", "status": "updated", "currentMindset": "≤15字白话短语", "summary": "可选精炼事实摘要", "epistemicNotes": [], "relationUpdates": [{ "fromId": "...", "toId": "...", "surfaceAttitude": "≤15字白话短语", "innerAttitude": "≤15字白话短语", "openKnots": [] }], "threadUpdates": [], "aliasProposals": [{ "fromId": "...", "toId": "...", "reason": "..." }] }。',
   ].join('\n');
 }
 
 function buildEpochCompactorSystemPrompt() {
   return [
-    '你是角色扮演记忆系统的「宏观篇章压缩器 (Epoch Compactor)」。请仅输出合法 JSON，严禁华丽文学腔。',
-    '任务：将提供的早期观察记录浓缩为一个客观宏观篇章摘要，保留关键转折、后续影响与代表性引言 ID。',
-    '输出格式：{ "title": "篇章标题", "summary": "客观总结", "keyTurns": [], "consequences": [], "representativeQuoteIds": [] }。',
+    '你是角色扮演记忆系统的「宏观篇章压缩器 (Epoch Compactor)」。请仅输出合法 JSON，严禁华丽文学腔或网文八股（严禁「风云突变」「暗流涌动」「命运的齿轮」等套话）。',
+    '任务：用平实克制的史官/纪事档案体，将提供的早期观察记录浓缩为一个客观宏观篇章摘要，只保留时间/地点/人物/因果转折与代表性引言 ID。',
+    '输出格式：{ "title": "简洁纪事标题", "summary": "客观纪事总结", "keyTurns": [], "consequences": [], "representativeQuoteIds": [] }。',
   ].join('\n');
 }
 
