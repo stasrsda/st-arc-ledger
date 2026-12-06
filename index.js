@@ -1926,7 +1926,25 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       await controller.syncWaterlineNow();
     }
 
+    const TAB_PERSIST_KEY = 'arc_ledger_v2_last_tab';
     let activeTab = 'overview';
+    try {
+      const savedTab = localStorage.getItem(TAB_PERSIST_KEY);
+      if (['overview', 'observations', 'peers', 'threads', 'world', 'trace'].includes(savedTab)) {
+        activeTab = savedTab;
+      }
+    } catch {
+      // ignore
+    }
+    let apiPanelOpen = !isApiConfigured(controller.getSettings().apiConfig);
+    let promptPanelOpen = false;
+    const collapsedTables = new Set();
+    let activeCloseModal = () => backdrop.remove();
+    const onModalKeyDown = e => {
+      if (e.key === 'Escape' && document.body.contains(backdrop)) {
+        activeCloseModal();
+      }
+    };
     let obsFloorFilter = '';
     let obsCatFilter = 'ALL';
     let obsFrameFilter = 'ALL';
@@ -2125,24 +2143,26 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               <span class="arc-tag ok">水位 #${ledger.lastArchivedFloor}</span>
               <span class="arc-tag">观察 ${ledger.observations.length}</span>
               <span class="arc-tag">人物 ${peersArr.length}</span>
-              <span class="arc-tag warn">活跃伏笔 ${openThreads}</span>
+              <span class="arc-tag warn">伏笔 ${openThreads}</span>
               <span class="arc-tag">静态 ${compiled.staticTokens}/${compiled.budgetTokens}t</span>
             </div>
-            <div style="display:flex;gap:6px;">
-              ${status.recallInFlight ? `<button class="arc-btn danger" id="arc-abort-recall">⏭️ 跳过本轮查档</button>` : ''}
-              <button class="arc-btn" id="arc-close-modal">✕ 关闭</button>
+            <div class="arc-header-actions">
+              <button class="arc-btn ${status.pendingFloors.length > 0 ? 'primary' : ''}" id="arc-hdr-backfill" ${status.backfillRunning ? 'disabled' : ''} title="一键归档所有待填楼层">▶️ 补档 (${status.pendingFloors.length})</button>
+              <button class="arc-btn" id="arc-hdr-refresh-static" title="立即重编并注入静态宽前缀快照">🔄 刷新快照</button>
+              ${status.recallInFlight ? `<button class="arc-btn danger" id="arc-abort-recall">⏭️ 跳过查档</button>` : ''}
+              <button class="arc-btn" id="arc-close-modal" title="关闭工作台 (Esc)">✕ 关闭</button>
             </div>
           </div>
 
           ${renderBanners(status, ctx)}
 
           <div class="arc-tabs">
-            <button class="arc-tab-btn ${activeTab === 'overview' ? 'active' : ''}" data-tab="overview">⚙️ 1. 总览与配置</button>
+            <button class="arc-tab-btn ${activeTab === 'overview' ? 'active' : ''}" data-tab="overview">⚙️ 1. 控制台与配置</button>
             <button class="arc-tab-btn ${activeTab === 'observations' ? 'active' : ''}" data-tab="observations">📜 2. 观察与卷宗</button>
             <button class="arc-tab-btn ${activeTab === 'peers' ? 'active' : ''}" data-tab="peers">💞 3. 人物与关系网</button>
             <button class="arc-tab-btn ${activeTab === 'threads' ? 'active' : ''}" data-tab="threads">🧵 4. 伏笔与心结</button>
             <button class="arc-tab-btn ${activeTab === 'world' ? 'active' : ''}" data-tab="world">🗺️ 5. 世界与自定义表</button>
-            <button class="arc-tab-btn ${activeTab === 'trace' ? 'active' : ''}" data-tab="trace">🔍 6. 查档轨迹与注入预览</button>
+            <button class="arc-tab-btn ${activeTab === 'trace' ? 'active' : ''}" data-tab="trace">🔍 6. 轨迹与注入预览</button>
           </div>
 
           <div class="arc-modal-body" id="arc-tab-content"></div>
@@ -2152,19 +2172,59 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       const body = backdrop.querySelector('#arc-tab-content');
 
       if (activeTab === 'overview') {
+        const readModelLabel = settings.apiConfig.channel === 'profile'
+          ? (settings.apiConfig.profileId || '未选预设')
+          : (settings.apiConfig.model || '未填模型');
+        const writeModelLabel = settings.observerApiConfig.useSameAsMain
+          ? '同查档'
+          : `${settings.observerApiConfig.model || '未填'}${settings.observerApiConfig.stream ? ' · SSE' : ''}`;
+        const reflModelLabel = settings.reflectorApiConfig?.useSameAsObserver !== false
+          ? '同写档'
+          : (settings.reflectorApiConfig?.model || '未填');
+        const apiSummaryText = `查档: ${readModelLabel} · 写档: ${writeModelLabel} · 反思: ${reflModelLabel}${settings.decisionRouterConfig.enabled ? ' · 决策槽开' : ''}${settings.embeddingRecallConfig.enabled ? ' · 向量槽开' : ''}`;
+
         body.innerHTML = `
           <div class="arc-card">
-            <div class="arc-card-title"><span>🎛️ 核心引擎与读取模式</span></div>
+            <div class="arc-card-title">
+              <span>⚡ 日常填表与水位线控制台</span>
+              <span class="arc-muted">${settings.autoArchiveEnabled !== false ? `自动填表开启 · 每 ${Math.max(1, Number(settings.archiveEveryNFloors) || 1)} 楼一填 · ${settings.skipLatestFloor !== false ? '跳过最新楼' : '包含最新楼'}` : '自动填表已关闭（仅手动补档）'}</span>
+            </div>
+            <div class="arc-switch-grid">
+              <label class="arc-switch-pill"><input type="checkbox" id="arc-cfg-enabled" ${settings.enabled ? 'checked' : ''}/> 启用 ArcLedger v2 总开关</label>
+              <label class="arc-switch-pill"><input type="checkbox" id="arc-cfg-auto-archive" ${settings.autoArchiveEnabled !== false ? 'checked' : ''}/> 对话时后台自动归档填表</label>
+              <label class="arc-switch-pill"><input type="checkbox" id="arc-cfg-skip-latest" ${settings.skipLatestFloor !== false ? 'checked' : ''}/> 跳过最新楼（方便刷 Swipe）</label>
+              <label class="arc-switch-pill"><input type="checkbox" id="arc-cfg-auto-refresh-static" ${settings.autoRefreshStaticPrefix !== false ? 'checked' : ''}/> 改动后自动刷新静态快照</label>
+              <label class="arc-switch-pill"><input type="checkbox" id="arc-cfg-observer-wb-init" ${settings.observerWorldbookInit === true ? 'checked' : ''}/> 填表/重填附带出场角色世界书初始化</label>
+              <label class="arc-switch-pill"><input type="checkbox" id="arc-cfg-native-regex" ${settings.useNativeRegex ? 'checked' : ''}/> 优先调用酒馆原生正则清洗</label>
+            </div>
+            <div class="arc-action-split">
+              <div class="arc-action-group">
+                <button class="arc-btn primary" id="arc-run-backfill" ${status.backfillRunning ? 'disabled' : ''}>▶️ 立即补档 (${status.pendingFloors.length} 待归档)</button>
+                <button class="arc-btn" id="arc-run-manual-reflector">🧠 手动反思/压缩</button>
+                <button class="arc-btn warn" id="arc-toggle-pause">${status.backfillPaused ? '▶️ 恢复补档' : '⏸️ 暂停补档'}</button>
+                <button class="arc-btn" id="arc-run-selfcheck">🧪 宿主自检</button>
+              </div>
+              <div class="arc-danger-zone">
+                <span class="arc-muted" style="font-weight:600;color:#9e2a2b;">回退重填：从第</span>
+                <input class="arc-input" type="number" id="arc-refill-floor" style="width:68px;padding:4px 6px;" value="0" min="0"/>
+                <span class="arc-muted" style="color:#9e2a2b;">楼起</span>
+                <button class="arc-btn danger" id="arc-do-refill">✂️ 砍头重填</button>
+              </div>
+            </div>
+            ${hostCheckOutput ? `<pre class="arc-pre" style="margin-top:10px;">${escapeHtml(hostCheckOutput)}</pre>` : ''}
+          </div>
+
+          <div class="arc-card">
+            <div class="arc-card-title">
+              <span>🎛️ 读取策略、预算与节拍参数</span>
+              <button class="arc-btn primary" id="arc-save-all-cfg">💾 保存全部配置</button>
+            </div>
             <div class="arc-grid-3">
               <label class="arc-field">
-                <span>引擎总开关</span>
-                <div><input type="checkbox" id="arc-cfg-enabled" ${settings.enabled ? 'checked' : ''}/> 启用 ArcLedger v2</div>
-              </label>
-              <label class="arc-field">
-                <span>读取模式 (1 / 2 / 3 切换)</span>
+                <span>读取模式（1 / 2 / 3）</span>
                 <select class="arc-select" id="arc-cfg-readmode">
                   <option value="pure_wide_prefix" ${settings.readMode === 'pure_wide_prefix' ? 'selected' : ''}>模式 1：纯宽前缀缓存（0ms 零等待）</option>
-                  <option value="hybrid_subagent" ${settings.readMode === 'hybrid_subagent' ? 'selected' : ''}>模式 2：宽前缀 + 隔离查档子代理（默认）</option>
+                  <option value="hybrid_subagent" ${settings.readMode === 'hybrid_subagent' ? 'selected' : ''}>模式 2：宽前缀 + 隔离查档子代理（推荐）</option>
                   <option value="native_main_tools" ${settings.readMode === 'native_main_tools' ? 'selected' : ''}>模式 3：主模型原生工具调用</option>
                 </select>
               </label>
@@ -2177,12 +2237,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                   <option value="custom" ${settings.budgetPreset === 'custom' ? 'selected' : ''}>自定义预算</option>
                 </select>
               </label>
-            </div>
-            <div class="arc-grid-3" style="margin-top:8px;">
-              <label class="arc-field">
-                <span>自定义预算（仅选自定义时生效）</span>
-                <input class="arc-input" type="number" id="arc-cfg-custom-budget" value="${escapeHtml(settings.customBudgetTokens)}"/>
-              </label>
               <label class="arc-field">
                 <span>模式 2 查档触发策略</span>
                 <select class="arc-select" id="arc-cfg-gate">
@@ -2191,245 +2245,220 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                   <option value="manual" ${settings.subagentGateMode === 'manual' ? 'selected' : ''}>仅手动</option>
                 </select>
               </label>
-              <label class="arc-field">
-                <span>酒馆正则清洗兜底</span>
-                <div><input type="checkbox" id="arc-cfg-native-regex" ${settings.useNativeRegex ? 'checked' : ''}/> 优先调用酒馆原生正则引擎</div>
-              </label>
             </div>
-          </div>
-
-          <div class="arc-card">
-            <div class="arc-card-title">
-              <span>🔌 模型槽 1：必填副 API（查档 / 观察归档）</span>
-              <button class="arc-btn primary" id="arc-save-main-key">💾 保存密钥与配置</button>
-            </div>
-            <div class="arc-grid-2">
-              <label class="arc-field">
-                <span>通道模式</span>
-                <select class="arc-select" id="arc-api-channel">
-                  <option value="direct" ${settings.apiConfig.channel === 'direct' ? 'selected' : ''}>独立 OpenAI 兼容直连</option>
-                  <option value="profile" ${settings.apiConfig.channel === 'profile' ? 'selected' : ''}>复用酒馆 Connection Profile（免跨域推荐）</option>
-                </select>
-              </label>
-              <label class="arc-field">
-                <span>${settings.apiConfig.channel === 'profile' ? '酒馆连接预设 ID' : '模型名称'}</span>
-                <input class="arc-input" id="arc-api-model" list="arc-main-model-datalist" value="${escapeHtml(settings.apiConfig.channel === 'profile' ? settings.apiConfig.profileId : settings.apiConfig.model)}"/>
-                <datalist id="arc-main-model-datalist">
-                  ${settings.apiConfig.channel === 'profile'
-                    ? (ctx?.extensionSettings?.connectionManager?.profiles || []).map(p => `<option value="${escapeHtml(p.id || p.name || '')}">${escapeHtml(p.name || p.id || '')}</option>`).join('')
-                    : fetchedMainModels.map(m => `<option value="${escapeHtml(m)}"></option>`).join('')}
-                </datalist>
-              </label>
-              <label class="arc-field">
-                <span>接口地址（Base URL）</span>
-                <input class="arc-input" id="arc-api-url" placeholder="https://api.example.com/v1" value="${escapeHtml(settings.apiConfig.baseUrl)}"/>
-              </label>
-              <label class="arc-field">
-                <span>API 密钥</span>
-                <input class="arc-input" type="password" id="arc-api-key" placeholder="sk-..." value="${escapeHtml(settings.apiConfig.apiKey)}"/>
-              </label>
-            </div>
-            ${fetchedMainModels.length > 0 && settings.apiConfig.channel !== 'profile' ? `
-              <div class="arc-toolbar" style="margin-top:6px;">
-                <span class="arc-muted">已拉取 ${fetchedMainModels.length} 个模型，快速选择：</span>
-                <select class="arc-select" id="arc-fetched-model-pick">
-                  <option value="">-- 选择已拉取的模型 --</option>
-                  ${fetchedMainModels.map(m => `<option value="${escapeHtml(m)}" ${settings.apiConfig.model === m ? 'selected' : ''}>${escapeHtml(m)}</option>`).join('')}
-                </select>
-              </div>
-            ` : ''}
-            <div class="arc-toolbar" style="margin-top:8px;">
-              <label><input type="checkbox" id="arc-obs-same" ${settings.observerApiConfig.useSameAsMain ? 'checked' : ''}/> 写档 Observer 复用上方主副 API（取消可写查分设）</label>
-              <button class="arc-btn" id="arc-fetch-models">📥 拉取 /models</button>
-              <button class="arc-btn" id="arc-test-main-api">🧪 测试连接</button>
-              <span id="arc-main-api-msg" class="arc-muted">${escapeHtml(mainApiStatusMsg)}</span>
-            </div>
-            ${!settings.observerApiConfig.useSameAsMain ? `
-              <div class="arc-grid-3" style="margin-top:8px;">
-                <input class="arc-input" id="arc-obs-url" placeholder="Observer Base URL" value="${escapeHtml(settings.observerApiConfig.baseUrl)}"/>
-                <input class="arc-input" type="password" id="arc-obs-key" placeholder="Observer API Key" value="${escapeHtml(settings.observerApiConfig.apiKey)}"/>
-                <input class="arc-input" id="arc-obs-model" list="arc-obs-model-datalist" placeholder="Observer Model" value="${escapeHtml(settings.observerApiConfig.model)}"/>
-                <datalist id="arc-obs-model-datalist">
-                  ${fetchedObsModels.map(m => `<option value="${escapeHtml(m)}"></option>`).join('')}
-                </datalist>
-              </div>
-              <div class="arc-toolbar" style="margin-top:6px;">
-                <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
-                  <input type="checkbox" id="arc-obs-stream" ${settings.observerApiConfig?.stream === true ? 'checked' : ''}/> 流式传输 SSE（防中转 100s~120s 网关超时；配合普通/假流式模型开启）
-                </label>
-                <button class="arc-btn" id="arc-fetch-obs-models">📥 拉取 Observer /models</button>
-                <button class="arc-btn" id="arc-test-obs-api">🧪 测试 Observer</button>
-                ${fetchedObsModels.length > 0 ? `
-                  <select class="arc-select" id="arc-fetched-obs-pick">
-                    <option value="">-- 选择 Observer 模型 (${fetchedObsModels.length}) --</option>
-                    ${fetchedObsModels.map(m => `<option value="${escapeHtml(m)}" ${settings.observerApiConfig.model === m ? 'selected' : ''}>${escapeHtml(m)}</option>`).join('')}
-                  </select>
-                ` : ''}
-                <span id="arc-obs-api-msg" class="arc-muted">${escapeHtml(obsStatusMsg)}</span>
-              </div>
-            ` : ''}
-            <div class="arc-toolbar" style="margin-top:8px;padding-top:8px;border-top:1px dashed rgba(148,163,184,0.2);">
-              <label><input type="checkbox" id="arc-refl-same" ${settings.reflectorApiConfig?.useSameAsObserver !== false ? 'checked' : ''}/> 周期反思 / 压缩 Reflector 复用写档模型（取消可单独分流给廉价/不限次模型）</label>
-            </div>
-            ${settings.reflectorApiConfig?.useSameAsObserver === false ? `
-              <div class="arc-grid-3" style="margin-top:6px;">
-                <input class="arc-input" id="arc-refl-url" placeholder="Reflector Base URL (如硅基流动/中转)" value="${escapeHtml(settings.reflectorApiConfig?.baseUrl || '')}"/>
-                <input class="arc-input" type="password" id="arc-refl-key" placeholder="Reflector API Key" value="${escapeHtml(settings.reflectorApiConfig?.apiKey || '')}"/>
-                <input class="arc-input" id="arc-refl-model" list="arc-refl-model-datalist" placeholder="Reflector 廉价模型名" value="${escapeHtml(settings.reflectorApiConfig?.model || '')}"/>
-                <datalist id="arc-refl-model-datalist">
-                  ${fetchedReflModels.map(m => `<option value="${escapeHtml(m)}"></option>`).join('')}
-                </datalist>
-              </div>
-              <div class="arc-toolbar" style="margin-top:6px;">
-                <button class="arc-btn" id="arc-save-refl-key">💾 保存反思模型</button>
-                <button class="arc-btn" id="arc-fetch-refl-models">📥 拉取反思 /models</button>
-                <button class="arc-btn" id="arc-test-refl-api">🧪 测试反思模型</button>
-                ${fetchedReflModels.length > 0 ? `
-                  <select class="arc-select" id="arc-fetched-refl-pick">
-                    <option value="">-- 选择反思模型 (${fetchedReflModels.length}) --</option>
-                    ${fetchedReflModels.map(m => `<option value="${escapeHtml(m)}" ${settings.reflectorApiConfig?.model === m ? 'selected' : ''}>${escapeHtml(m)}</option>`).join('')}
-                  </select>
-                ` : ''}
-                <span id="arc-refl-api-msg" class="arc-muted">${escapeHtml(reflStatusMsg)}</span>
-              </div>
-            ` : ''}
-          </div>
-
-          <div class="arc-grid-2">
-            <div class="arc-card">
-              <div class="arc-card-title">
-                <span>⚡ 模型槽 2（可选）：快速决策路由模型</span>
-                <button class="arc-btn" id="arc-save-dr-key">💾 保存密钥</button>
-              </div>
-              <div class="arc-toolbar">
-                <label><input type="checkbox" id="arc-dr-enabled" ${settings.decisionRouterConfig.enabled ? 'checked' : ''}/> 启用决策路由</label>
-                <label><input type="checkbox" id="arc-dr-strict" ${settings.decisionRouterConfig.strictHaltOnError ? 'checked' : ''}/> 严格报错中断发送</label>
-                <select class="arc-select" id="arc-dr-provider">
-                  <option value="auto" ${(settings.decisionRouterConfig.provider || 'auto') === 'auto' ? 'selected' : ''}>协议：自动识别</option>
-                  <option value="gemini" ${settings.decisionRouterConfig.provider === 'gemini' ? 'selected' : ''}>协议：谷歌 Gemini</option>
-                  <option value="openai" ${settings.decisionRouterConfig.provider === 'openai' ? 'selected' : ''}>协议：OpenAI 兼容</option>
-                </select>
-              </div>
-              <div class="arc-grid-2">
-                <input class="arc-input" id="arc-dr-url" placeholder="Base URL" value="${escapeHtml(settings.decisionRouterConfig.baseUrl || '')}"/>
-                <input class="arc-input" id="arc-dr-model" list="arc-dr-model-datalist" placeholder="Model" value="${escapeHtml(settings.decisionRouterConfig.model || '')}"/>
-                <datalist id="arc-dr-model-datalist">
-                  ${fetchedDrModels.map(m => `<option value="${escapeHtml(m)}"></option>`).join('')}
-                </datalist>
-                <input class="arc-input" type="password" id="arc-dr-key" placeholder="API Key" value="${escapeHtml(settings.decisionRouterConfig.apiKey || '')}"/>
-                <div class="arc-toolbar" style="margin:0;">
-                  <button class="arc-btn" id="arc-fetch-dr-models">📥 拉取模型</button>
-                  <button class="arc-btn" id="arc-test-dr">🧪 测试决策槽</button>
-                </div>
-              </div>
-              ${fetchedDrModels.length > 0 ? `
-                <div class="arc-toolbar" style="margin-top:6px;">
-                  <select class="arc-select" id="arc-fetched-dr-pick">
-                    <option value="">-- 选择决策模型 (${fetchedDrModels.length}) --</option>
-                    ${fetchedDrModels.map(m => `<option value="${escapeHtml(m)}" ${settings.decisionRouterConfig.model === m ? 'selected' : ''}>${escapeHtml(m)}</option>`).join('')}
-                  </select>
-                </div>
-              ` : ''}
-              ${drStatusMsg ? `<div class="arc-muted" style="margin-top:6px;">${escapeHtml(drStatusMsg)}</div>` : ''}
-            </div>
-
-            <div class="arc-card">
-              <div class="arc-card-title">
-                <span>🧲 模型槽 3（可选）：Embedding 向量语义召回</span>
-                <button class="arc-btn" id="arc-save-emb-key">💾 保存密钥</button>
-              </div>
-              <div class="arc-toolbar">
-                <label><input type="checkbox" id="arc-emb-enabled" ${settings.embeddingRecallConfig.enabled ? 'checked' : ''}/> 启用向量召回</label>
-                <label><input type="checkbox" id="arc-emb-strict" ${settings.embeddingRecallConfig.strictHaltOnError ? 'checked' : ''}/> 严格报错中断发送</label>
-                <select class="arc-select" id="arc-emb-provider">
-                  <option value="auto" ${(settings.embeddingRecallConfig.provider || 'gemini') === 'auto' ? 'selected' : ''}>协议：自动识别</option>
-                  <option value="gemini" ${(settings.embeddingRecallConfig.provider || 'gemini') === 'gemini' ? 'selected' : ''}>协议：谷歌 Gemini</option>
-                  <option value="openai" ${settings.embeddingRecallConfig.provider === 'openai' ? 'selected' : ''}>协议：OpenAI 兼容</option>
-                </select>
-              </div>
-              <div class="arc-grid-2">
-                <input class="arc-input" id="arc-emb-url" placeholder="Base URL" value="${escapeHtml(settings.embeddingRecallConfig.baseUrl || '')}"/>
-                <input class="arc-input" id="arc-emb-model" list="arc-emb-model-datalist" placeholder="Embedding Model" value="${escapeHtml(settings.embeddingRecallConfig.model || '')}"/>
-                <datalist id="arc-emb-model-datalist">
-                  ${fetchedEmbModels.map(m => `<option value="${escapeHtml(m)}"></option>`).join('')}
-                </datalist>
-                <input class="arc-input" type="password" id="arc-emb-key" placeholder="API Key" value="${escapeHtml(settings.embeddingRecallConfig.apiKey || '')}"/>
-                <div class="arc-toolbar" style="margin:0;">
-                  <button class="arc-btn" id="arc-fetch-emb-models">📥 拉取模型</button>
-                  <button class="arc-btn" id="arc-test-emb">🧪 测试向量槽</button>
-                </div>
-              </div>
-              ${fetchedEmbModels.length > 0 ? `
-                <div class="arc-toolbar" style="margin-top:6px;">
-                  <select class="arc-select" id="arc-fetched-emb-pick">
-                    <option value="">-- 选择 Embedding 模型 (${fetchedEmbModels.length}) --</option>
-                    ${fetchedEmbModels.map(m => `<option value="${escapeHtml(m)}" ${settings.embeddingRecallConfig.model === m ? 'selected' : ''}>${escapeHtml(m)}</option>`).join('')}
-                  </select>
-                </div>
-              ` : ''}
-              ${embStatusMsg ? `<div class="arc-muted" style="margin-top:6px;">${escapeHtml(embStatusMsg)}</div>` : ''}
-            </div>
-          </div>
-
-          <div class="arc-card">
-            <div class="arc-card-title">
-              <span>📝 自动填表与水位线控制</span>
-              <span class="arc-muted">${settings.autoArchiveEnabled !== false ? `自动填表开启 · 每 ${Math.max(1, Number(settings.archiveEveryNFloors) || 1)} 楼一填 · ${settings.skipLatestFloor !== false ? '跳过最新楼' : '包含最新楼'}` : '自动填表已关闭（仅手动补档）'}</span>
-            </div>
-            <div class="arc-grid-3" style="margin-bottom:10px;">
-              <label class="arc-field">
-                <span>自动填表开关</span>
-                <div><input type="checkbox" id="arc-cfg-auto-archive" ${settings.autoArchiveEnabled !== false ? 'checked' : ''}/> 对话时后台自动归档填表</div>
-              </label>
+            <div class="arc-grid-3" style="margin-top:8px;">
               <label class="arc-field">
                 <span>几楼一填（待归档达到此楼数触发）</span>
                 <input class="arc-input" type="number" id="arc-cfg-archive-every" min="1" max="50" value="${escapeHtml(Math.max(1, Number(settings.archiveEveryNFloors) || 1))}"/>
               </label>
               <label class="arc-field">
-                <span>最新楼不填开关</span>
-                <div><input type="checkbox" id="arc-cfg-skip-latest" ${settings.skipLatestFloor !== false ? 'checked' : ''}/> 跳过最新楼（方便随便 Swipe 刷卡）</div>
+                <span>周期反思间隔（0 = 关闭，确保 1 次请求/填表）</span>
+                <input class="arc-input" type="number" id="arc-cfg-reflector-interval" min="0" max="100" value="${escapeHtml(Number.isFinite(Number(settings.reflectorInterval)) ? Math.max(0, Number(settings.reflectorInterval)) : 0)}"/>
+              </label>
+              <label class="arc-field">
+                <span>全局请求超时（秒，默认 600s）${settings.budgetPreset === 'custom' ? ' / 自定义预算' : ''}</span>
+                <div style="display:flex;gap:6px;">
+                  <input class="arc-input" type="number" id="arc-cfg-timeout-sec" min="10" max="3600" style="flex:1;" value="${escapeHtml(Math.max(10, Math.round((Number(settings.requestTimeoutSec) || Math.round((Number(settings.observerApiConfig?.timeoutMs) || 600000) / 1000)))))}"/>
+                  <input class="arc-input" type="number" id="arc-cfg-custom-budget" style="flex:1;${settings.budgetPreset === 'custom' ? '' : 'display:none;'}" title="自定义预算词元数" value="${escapeHtml(settings.customBudgetTokens)}"/>
+                </div>
               </label>
             </div>
-            <div class="arc-toolbar" style="margin-bottom:8px;">
-              <label class="arc-field" style="flex-direction:row;align-items:center;gap:8px;">
-                <span>周期反思 Reflector 间隔（0 = 关闭，确保每次填表仅 1 次副 API 请求）</span>
-                <input class="arc-input" type="number" id="arc-cfg-reflector-interval" min="0" max="100" style="width:76px;" value="${escapeHtml(Number.isFinite(Number(settings.reflectorInterval)) ? Math.max(0, Number(settings.reflectorInterval)) : 0)}"/>
-              </label>
-              <label class="arc-field" style="flex-direction:row;align-items:center;gap:8px;">
-                <span>全局请求超时（秒，默认 600s = 10 分钟）</span>
-                <input class="arc-input" type="number" id="arc-cfg-timeout-sec" min="10" max="3600" style="width:86px;" value="${escapeHtml(Math.max(10, Math.round((Number(settings.requestTimeoutSec) || Math.round((Number(settings.observerApiConfig?.timeoutMs) || 600000) / 1000)))))}"/>
-              </label>
-              <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
-                <input type="checkbox" id="arc-cfg-auto-refresh-static" ${settings.autoRefreshStaticPrefix !== false ? 'checked' : ''}/> 改动后自动刷新静态快照（400ms 防抖合并）
-              </label>
-              <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
-                <input type="checkbox" id="arc-cfg-observer-wb-init" ${settings.observerWorldbookInit === true ? 'checked' : ''}/> 填表/重填时附带世界书初始化（按出场角色带入世界书；关闭则仅读楼层正文）
-              </label>
-            </div>
-            <div class="arc-toolbar">
-              <button class="arc-btn primary" id="arc-save-all-cfg">💾 保存全部配置</button>
-              <button class="arc-btn" id="arc-run-backfill" ${status.backfillRunning ? 'disabled' : ''}>▶️ 手动补档 (${status.pendingFloors.length} 待归档)</button>
-              <button class="arc-btn" id="arc-run-manual-reflector">🧠 手动反思/压缩</button>
-              <button class="arc-btn warn" id="arc-toggle-pause">${status.backfillPaused ? '▶️ 恢复补档' : '⏸️ 暂停补档'}</button>
-              <input class="arc-input" type="number" id="arc-refill-floor" style="width:90px;" value="0" min="0"/>
-              <button class="arc-btn danger" id="arc-do-refill">✂️ 砍头重填</button>
-              <button class="arc-btn" id="arc-run-selfcheck">🧪 运行 5 项宿主自检</button>
-            </div>
-            ${hostCheckOutput ? `<pre class="arc-pre">${escapeHtml(hostCheckOutput)}</pre>` : ''}
           </div>
 
           <div class="arc-card">
-            <details>
-              <summary class="arc-card-title" style="cursor:pointer;margin-bottom:0;">
-                <span>📝 提示词自定义中心（全部 7 个 AI 系统提示词可自由修改 / 恢复默认）</span>
-                <span class="arc-muted">${Object.values(settings.customPrompts || {}).filter(v => String(v || '').trim()).length} / 7 已自定义</span>
+            <details id="arc-api-details" ${apiPanelOpen ? 'open' : ''}>
+              <summary class="arc-card-title arc-collapsible-summary">
+                <span><span class="arc-summary-chevron">▸</span>🔌 模型路由与密钥配置（槽 1 查/写/反思 · 槽 2 决策 · 槽 3 向量）</span>
+                <span class="arc-muted" style="font-weight:400;">${escapeHtml(apiSummaryText)}</span>
               </summary>
-              <div class="arc-muted" style="margin:8px 0;">留空或与默认一致时自动使用内置提示词；修改后点下方「💾 保存提示词」即时生效，建议保留 JSON 输出结构说明以免解析失败。</div>
+
+              <div class="arc-card" style="margin-bottom:10px;">
+                <div class="arc-card-title">
+                  <span>🔌 模型槽 1：必填副 API（查档 / 观察归档 / 反思分流）</span>
+                  <button class="arc-btn primary" id="arc-save-main-key">💾 保存密钥与配置</button>
+                </div>
+                <div class="arc-grid-2">
+                  <label class="arc-field">
+                    <span>通道模式</span>
+                    <select class="arc-select" id="arc-api-channel">
+                      <option value="direct" ${settings.apiConfig.channel === 'direct' ? 'selected' : ''}>独立 OpenAI 兼容直连</option>
+                      <option value="profile" ${settings.apiConfig.channel === 'profile' ? 'selected' : ''}>复用酒馆 Connection Profile（免跨域推荐）</option>
+                    </select>
+                  </label>
+                  <label class="arc-field">
+                    <span>${settings.apiConfig.channel === 'profile' ? '酒馆连接预设 ID' : '模型名称'}</span>
+                    <input class="arc-input" id="arc-api-model" list="arc-main-model-datalist" value="${escapeHtml(settings.apiConfig.channel === 'profile' ? settings.apiConfig.profileId : settings.apiConfig.model)}"/>
+                    <datalist id="arc-main-model-datalist">
+                      ${settings.apiConfig.channel === 'profile'
+                        ? (ctx?.extensionSettings?.connectionManager?.profiles || []).map(p => `<option value="${escapeHtml(p.id || p.name || '')}">${escapeHtml(p.name || p.id || '')}</option>`).join('')
+                        : fetchedMainModels.map(m => `<option value="${escapeHtml(m)}"></option>`).join('')}
+                    </datalist>
+                  </label>
+                  <label class="arc-field">
+                    <span>接口地址（Base URL）</span>
+                    <input class="arc-input" id="arc-api-url" placeholder="https://api.example.com/v1" value="${escapeHtml(settings.apiConfig.baseUrl)}"/>
+                  </label>
+                  <label class="arc-field">
+                    <span>API 密钥</span>
+                    <input class="arc-input" type="password" id="arc-api-key" placeholder="sk-..." value="${escapeHtml(settings.apiConfig.apiKey)}"/>
+                  </label>
+                </div>
+                ${fetchedMainModels.length > 0 && settings.apiConfig.channel !== 'profile' ? `
+                  <div class="arc-toolbar" style="margin-top:6px;">
+                    <span class="arc-muted">已拉取 ${fetchedMainModels.length} 个模型，快速选择：</span>
+                    <select class="arc-select" id="arc-fetched-model-pick">
+                      <option value="">-- 选择已拉取的模型 --</option>
+                      ${fetchedMainModels.map(m => `<option value="${escapeHtml(m)}" ${settings.apiConfig.model === m ? 'selected' : ''}>${escapeHtml(m)}</option>`).join('')}
+                    </select>
+                  </div>
+                ` : ''}
+                <div class="arc-toolbar" style="margin-top:8px;">
+                  <label><input type="checkbox" id="arc-obs-same" ${settings.observerApiConfig.useSameAsMain ? 'checked' : ''}/> 写档 Observer 复用上方主副 API（取消可写查分设）</label>
+                  <button class="arc-btn" id="arc-fetch-models">📥 拉取 /models</button>
+                  <button class="arc-btn" id="arc-test-main-api">🧪 测试连接</button>
+                  <span id="arc-main-api-msg" class="arc-muted">${escapeHtml(mainApiStatusMsg)}</span>
+                </div>
+                ${!settings.observerApiConfig.useSameAsMain ? `
+                  <div class="arc-grid-3" style="margin-top:8px;">
+                    <input class="arc-input" id="arc-obs-url" placeholder="Observer Base URL" value="${escapeHtml(settings.observerApiConfig.baseUrl)}"/>
+                    <input class="arc-input" type="password" id="arc-obs-key" placeholder="Observer API Key" value="${escapeHtml(settings.observerApiConfig.apiKey)}"/>
+                    <input class="arc-input" id="arc-obs-model" list="arc-obs-model-datalist" placeholder="Observer Model" value="${escapeHtml(settings.observerApiConfig.model)}"/>
+                    <datalist id="arc-obs-model-datalist">
+                      ${fetchedObsModels.map(m => `<option value="${escapeHtml(m)}"></option>`).join('')}
+                    </datalist>
+                  </div>
+                  <div class="arc-toolbar" style="margin-top:6px;">
+                    <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
+                      <input type="checkbox" id="arc-obs-stream" ${settings.observerApiConfig?.stream === true ? 'checked' : ''}/> 流式传输 SSE（防中转 100s~120s 网关超时）
+                    </label>
+                    <button class="arc-btn" id="arc-fetch-obs-models">📥 拉取 Observer /models</button>
+                    <button class="arc-btn" id="arc-test-obs-api">🧪 测试 Observer</button>
+                    ${fetchedObsModels.length > 0 ? `
+                      <select class="arc-select" id="arc-fetched-obs-pick">
+                        <option value="">-- 选择 Observer 模型 (${fetchedObsModels.length}) --</option>
+                        ${fetchedObsModels.map(m => `<option value="${escapeHtml(m)}" ${settings.observerApiConfig.model === m ? 'selected' : ''}>${escapeHtml(m)}</option>`).join('')}
+                      </select>
+                    ` : ''}
+                    <span id="arc-obs-api-msg" class="arc-muted">${escapeHtml(obsStatusMsg)}</span>
+                  </div>
+                ` : ''}
+                <div class="arc-toolbar" style="margin-top:8px;padding-top:8px;border-top:1px dashed rgba(196,152,74,0.3);">
+                  <label><input type="checkbox" id="arc-refl-same" ${settings.reflectorApiConfig?.useSameAsObserver !== false ? 'checked' : ''}/> 周期反思 / 压缩 Reflector 复用写档模型（取消可单独分流给廉价/不限次模型）</label>
+                </div>
+                ${settings.reflectorApiConfig?.useSameAsObserver === false ? `
+                  <div class="arc-grid-3" style="margin-top:6px;">
+                    <input class="arc-input" id="arc-refl-url" placeholder="Reflector Base URL (如硅基流动/中转)" value="${escapeHtml(settings.reflectorApiConfig?.baseUrl || '')}"/>
+                    <input class="arc-input" type="password" id="arc-refl-key" placeholder="Reflector API Key" value="${escapeHtml(settings.reflectorApiConfig?.apiKey || '')}"/>
+                    <input class="arc-input" id="arc-refl-model" list="arc-refl-model-datalist" placeholder="Reflector 廉价模型名" value="${escapeHtml(settings.reflectorApiConfig?.model || '')}"/>
+                    <datalist id="arc-refl-model-datalist">
+                      ${fetchedReflModels.map(m => `<option value="${escapeHtml(m)}"></option>`).join('')}
+                    </datalist>
+                  </div>
+                  <div class="arc-toolbar" style="margin-top:6px;">
+                    <button class="arc-btn" id="arc-save-refl-key">💾 保存反思模型</button>
+                    <button class="arc-btn" id="arc-fetch-refl-models">📥 拉取反思 /models</button>
+                    <button class="arc-btn" id="arc-test-refl-api">🧪 测试反思模型</button>
+                    ${fetchedReflModels.length > 0 ? `
+                      <select class="arc-select" id="arc-fetched-refl-pick">
+                        <option value="">-- 选择反思模型 (${fetchedReflModels.length}) --</option>
+                        ${fetchedReflModels.map(m => `<option value="${escapeHtml(m)}" ${settings.reflectorApiConfig?.model === m ? 'selected' : ''}>${escapeHtml(m)}</option>`).join('')}
+                      </select>
+                    ` : ''}
+                    <span id="arc-refl-api-msg" class="arc-muted">${escapeHtml(reflStatusMsg)}</span>
+                  </div>
+                ` : ''}
+              </div>
+
+              <div class="arc-grid-2">
+                <div class="arc-card" style="margin-bottom:0;">
+                  <div class="arc-card-title">
+                    <span>⚡ 模型槽 2（可选）：快速决策路由</span>
+                    <button class="arc-btn" id="arc-save-dr-key">💾 保存密钥</button>
+                  </div>
+                  <div class="arc-toolbar">
+                    <label><input type="checkbox" id="arc-dr-enabled" ${settings.decisionRouterConfig.enabled ? 'checked' : ''}/> 启用决策路由</label>
+                    <label><input type="checkbox" id="arc-dr-strict" ${settings.decisionRouterConfig.strictHaltOnError ? 'checked' : ''}/> 严格报错中断</label>
+                    <select class="arc-select" id="arc-dr-provider">
+                      <option value="auto" ${(settings.decisionRouterConfig.provider || 'auto') === 'auto' ? 'selected' : ''}>协议：自动</option>
+                      <option value="gemini" ${settings.decisionRouterConfig.provider === 'gemini' ? 'selected' : ''}>协议：Gemini</option>
+                      <option value="openai" ${settings.decisionRouterConfig.provider === 'openai' ? 'selected' : ''}>协议：OpenAI</option>
+                    </select>
+                  </div>
+                  <div class="arc-grid-2">
+                    <input class="arc-input" id="arc-dr-url" placeholder="Base URL" value="${escapeHtml(settings.decisionRouterConfig.baseUrl || '')}"/>
+                    <input class="arc-input" id="arc-dr-model" list="arc-dr-model-datalist" placeholder="Model" value="${escapeHtml(settings.decisionRouterConfig.model || '')}"/>
+                    <datalist id="arc-dr-model-datalist">
+                      ${fetchedDrModels.map(m => `<option value="${escapeHtml(m)}"></option>`).join('')}
+                    </datalist>
+                    <input class="arc-input" type="password" id="arc-dr-key" placeholder="API Key" value="${escapeHtml(settings.decisionRouterConfig.apiKey || '')}"/>
+                    <div class="arc-toolbar" style="margin:0;">
+                      <button class="arc-btn" id="arc-fetch-dr-models">📥 拉取</button>
+                      <button class="arc-btn" id="arc-test-dr">🧪 测试</button>
+                    </div>
+                  </div>
+                  ${fetchedDrModels.length > 0 ? `
+                    <div class="arc-toolbar" style="margin-top:6px;">
+                      <select class="arc-select" id="arc-fetched-dr-pick">
+                        <option value="">-- 选择决策模型 (${fetchedDrModels.length}) --</option>
+                        ${fetchedDrModels.map(m => `<option value="${escapeHtml(m)}" ${settings.decisionRouterConfig.model === m ? 'selected' : ''}>${escapeHtml(m)}</option>`).join('')}
+                      </select>
+                    </div>
+                  ` : ''}
+                  ${drStatusMsg ? `<div class="arc-muted" style="margin-top:6px;">${escapeHtml(drStatusMsg)}</div>` : ''}
+                </div>
+
+                <div class="arc-card" style="margin-bottom:0;">
+                  <div class="arc-card-title">
+                    <span>🧲 模型槽 3（可选）：Embedding 向量召回</span>
+                    <button class="arc-btn" id="arc-save-emb-key">💾 保存密钥</button>
+                  </div>
+                  <div class="arc-toolbar">
+                    <label><input type="checkbox" id="arc-emb-enabled" ${settings.embeddingRecallConfig.enabled ? 'checked' : ''}/> 启用向量召回</label>
+                    <label><input type="checkbox" id="arc-emb-strict" ${settings.embeddingRecallConfig.strictHaltOnError ? 'checked' : ''}/> 严格报错中断</label>
+                    <select class="arc-select" id="arc-emb-provider">
+                      <option value="auto" ${(settings.embeddingRecallConfig.provider || 'gemini') === 'auto' ? 'selected' : ''}>协议：自动</option>
+                      <option value="gemini" ${(settings.embeddingRecallConfig.provider || 'gemini') === 'gemini' ? 'selected' : ''}>协议：Gemini</option>
+                      <option value="openai" ${settings.embeddingRecallConfig.provider === 'openai' ? 'selected' : ''}>协议：OpenAI</option>
+                    </select>
+                  </div>
+                  <div class="arc-grid-2">
+                    <input class="arc-input" id="arc-emb-url" placeholder="Base URL" value="${escapeHtml(settings.embeddingRecallConfig.baseUrl || '')}"/>
+                    <input class="arc-input" id="arc-emb-model" list="arc-emb-model-datalist" placeholder="Embedding Model" value="${escapeHtml(settings.embeddingRecallConfig.model || '')}"/>
+                    <datalist id="arc-emb-model-datalist">
+                      ${fetchedEmbModels.map(m => `<option value="${escapeHtml(m)}"></option>`).join('')}
+                    </datalist>
+                    <input class="arc-input" type="password" id="arc-emb-key" placeholder="API Key" value="${escapeHtml(settings.embeddingRecallConfig.apiKey || '')}"/>
+                    <div class="arc-toolbar" style="margin:0;">
+                      <button class="arc-btn" id="arc-fetch-emb-models">📥 拉取</button>
+                      <button class="arc-btn" id="arc-test-emb">🧪 测试</button>
+                    </div>
+                  </div>
+                  ${fetchedEmbModels.length > 0 ? `
+                    <div class="arc-toolbar" style="margin-top:6px;">
+                      <select class="arc-select" id="arc-fetched-emb-pick">
+                        <option value="">-- 选择 Embedding 模型 (${fetchedEmbModels.length}) --</option>
+                        ${fetchedEmbModels.map(m => `<option value="${escapeHtml(m)}" ${settings.embeddingRecallConfig.model === m ? 'selected' : ''}>${escapeHtml(m)}</option>`).join('')}
+                      </select>
+                    </div>
+                  ` : ''}
+                  ${embStatusMsg ? `<div class="arc-muted" style="margin-top:6px;">${escapeHtml(embStatusMsg)}</div>` : ''}
+                </div>
+              </div>
+            </details>
+          </div>
+
+          <div class="arc-card">
+            <details id="arc-prompt-details" ${promptPanelOpen ? 'open' : ''}>
+              <summary class="arc-card-title arc-collapsible-summary">
+                <span><span class="arc-summary-chevron">▸</span>📝 提示词自定义中心（全部 7 个 AI 系统提示词）</span>
+                <span class="arc-muted" style="font-weight:400;">${Object.values(settings.customPrompts || {}).filter(v => String(v || '').trim()).length} / 7 已自定义</span>
+              </summary>
+              <div class="arc-muted" style="margin:8px 0;">留空或与默认一致时自动使用内置提示词；修改后点下方「💾 保存全部提示词」即时生效，建议保留 JSON 输出结构说明以免解析失败。</div>
               ${PROMPT_ITEMS.map(item => {
                 const customVal = String(settings.customPrompts?.[item.key] || '').trim();
                 const shownVal = customVal || DEFAULT_PROMPT_MAP[item.key] || '';
                 return `
-                  <div style="margin-bottom:10px;padding-top:8px;border-top:1px dashed rgba(148,163,184,0.18);">
+                  <div style="margin-bottom:10px;padding-top:8px;border-top:1px dashed rgba(196,152,74,0.28);">
                     <div class="arc-toolbar" style="margin-bottom:4px;justify-content:space-between;">
                       <strong style="font-size:12.5px;">${escapeHtml(item.label)} ${customVal ? '<span class="arc-tag warn">已自定义</span>' : '<span class="arc-tag muted">默认</span>'}</strong>
                       <button class="arc-btn arc-prompt-reset" data-pkey="${escapeHtml(item.key)}" style="padding:2px 8px;font-size:11px;">↩️ 恢复默认</button>
@@ -2850,18 +2879,26 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             const cols = Array.isArray(schema.columns) ? schema.columns : [];
             const pk = schema.primaryKey || cols[0]?.key || 'id';
             const rows = Array.isArray(tbl.rows) ? tbl.rows : [];
+            const isCollapsed = collapsedTables.has(tid);
             return `
             <div class="arc-card">
-              <div class="arc-card-title">
-                <span>📋 ${escapeHtml(schema.name || tid)} <span class="arc-tag muted">${escapeHtml(tid)}</span></span>
-                <div style="display:flex;gap:6px;">
+              <div class="arc-card-title arc-action-split" style="margin-bottom:${isCollapsed ? '0' : '9px'};padding-bottom:${isCollapsed ? '0' : '6px'};border-bottom:${isCollapsed ? 'none' : ''};">
+                <span class="arc-tbl-toggle" data-tid="${escapeHtml(tid)}" style="cursor:pointer;user-select:none;display:inline-flex;align-items:center;gap:6px;">
+                  <span style="color:var(--arc-gold);font-size:12px;">${isCollapsed ? '▸' : '▾'}</span>
+                  📋 ${escapeHtml(schema.name || tid)}
+                  <span class="arc-tag muted">${rows.length} 行 · ${escapeHtml(tid)}</span>
+                </span>
+                <div class="arc-action-group">
                   <button class="arc-btn primary arc-tbl-ai-seed" data-tid="${escapeHtml(tid)}">✨ AI 补齐初始行</button>
-                  <button class="arc-btn arc-tbl-add-col" data-tid="${escapeHtml(tid)}">＋ 加一列</button>
                   <button class="arc-btn arc-tbl-add-row" data-tid="${escapeHtml(tid)}">＋ 加一行</button>
-                  <button class="arc-btn warn arc-tbl-clear-rows" data-tid="${escapeHtml(tid)}">🧹 清空表行</button>
-                  <button class="arc-btn danger arc-tbl-del" data-tid="${escapeHtml(tid)}">删除表</button>
+                  <button class="arc-btn arc-tbl-add-col" data-tid="${escapeHtml(tid)}">＋ 加一列</button>
+                  <div class="arc-danger-zone">
+                    <button class="arc-btn warn arc-tbl-clear-rows" data-tid="${escapeHtml(tid)}" style="padding:3px 8px;">🧹 清空行</button>
+                    <button class="arc-btn danger arc-tbl-del" data-tid="${escapeHtml(tid)}" style="padding:3px 8px;">删除表</button>
+                  </div>
                 </div>
               </div>
+              ${isCollapsed ? '' : `
               <div style="overflow-x:auto;">
               <table class="arc-table">
                 <thead>
@@ -2899,6 +2936,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                 </tbody>
               </table>
               </div>
+              `}
             </div>
           `;
           }).join('') || '<div class="arc-card arc-muted">暂无自定义扩展表，可使用上方 AI 读卡建表向导或新建空白表。</div>'}
@@ -2952,9 +2990,21 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
 
       // Bind common modal & banner handlers
-      backdrop.querySelector('#arc-close-modal')?.addEventListener('click', () => {
+      activeCloseModal = () => {
         if (activeTab === 'overview') saveOverviewForm();
+        document.removeEventListener('keydown', onModalKeyDown);
         backdrop.remove();
+      };
+      backdrop.querySelector('#arc-close-modal')?.addEventListener('click', activeCloseModal);
+      backdrop.querySelector('#arc-hdr-backfill')?.addEventListener('click', async () => {
+        if (activeTab === 'overview') saveOverviewForm();
+        await controller.runBackfill({ batchSize: 20 });
+        render();
+      });
+      backdrop.querySelector('#arc-hdr-refresh-static')?.addEventListener('click', async () => {
+        if (activeTab === 'overview') saveOverviewForm();
+        await controller.refreshStaticPrefix();
+        render();
       });
       backdrop.querySelector('#arc-abort-recall')?.addEventListener('click', () => {
         controller.abortCurrentRecall();
@@ -2964,6 +3014,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         btn.addEventListener('click', async () => {
           if (activeTab === 'overview') saveOverviewForm();
           activeTab = btn.dataset.tab;
+          try {
+            localStorage.setItem(TAB_PERSIST_KEY, activeTab);
+          } catch {
+            // ignore
+          }
           const curLedger = controller.getActiveLedger();
           if (
             activeTab === 'trace' &&
@@ -3131,7 +3186,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           render();
         });
       });
-      for (const sel of ['#arc-cfg-auto-archive', '#arc-cfg-archive-every', '#arc-cfg-skip-latest', '#arc-cfg-auto-refresh-static', '#arc-cfg-observer-wb-init', '#arc-obs-stream', '#arc-cfg-reflector-interval', '#arc-cfg-timeout-sec']) {
+      backdrop.querySelector('#arc-api-details')?.addEventListener('toggle', e => {
+        apiPanelOpen = Boolean(e.currentTarget?.open);
+      });
+      backdrop.querySelector('#arc-prompt-details')?.addEventListener('toggle', e => {
+        promptPanelOpen = Boolean(e.currentTarget?.open);
+      });
+      for (const sel of ['#arc-cfg-enabled', '#arc-cfg-readmode', '#arc-cfg-budget', '#arc-cfg-gate', '#arc-cfg-native-regex', '#arc-cfg-auto-archive', '#arc-cfg-archive-every', '#arc-cfg-skip-latest', '#arc-cfg-auto-refresh-static', '#arc-cfg-observer-wb-init', '#arc-obs-stream', '#arc-cfg-reflector-interval', '#arc-cfg-timeout-sec']) {
         backdrop.querySelector(sel)?.addEventListener('change', async () => {
           saveOverviewForm();
           await controller.syncWaterlineNow();
@@ -3350,7 +3411,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         render();
       });
       backdrop.querySelector('#arc-do-refill')?.addEventListener('click', async () => {
-        const f = Number(backdrop.querySelector('#arc-refill-floor')?.value || 0);
+        const f = Math.max(0, Math.floor(Number(backdrop.querySelector('#arc-refill-floor')?.value || 0)));
+        if (!confirm(`确认从第 ${f} 楼起截断并重新填表？（未锁定的楼层观察与变化记录将被回滚并重跑）`)) return;
         await controller.triggerTruncateRefill(f);
         render();
       });
@@ -3919,6 +3981,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           }
         });
       });
+      backdrop.querySelectorAll('.arc-tbl-toggle').forEach(el => {
+        el.addEventListener('click', () => {
+          const tid = el.dataset.tid;
+          if (!tid) return;
+          if (collapsedTables.has(tid)) collapsedTables.delete(tid);
+          else collapsedTables.add(tid);
+          render();
+        });
+      });
       backdrop.querySelectorAll('.arc-tbl-del').forEach(btn => {
         btn.addEventListener('click', async () => {
           const cur = controller.getActiveLedger();
@@ -3981,6 +4052,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     };
 
     render();
+    document.addEventListener('keydown', onModalKeyDown);
     document.body.appendChild(backdrop);
   }
 
