@@ -674,30 +674,119 @@ export function createArcLedgerController({
       return ctx.worldInfoEntries;
     }
     const entries = [];
+    const seenKeys = new Set();
+    const pushDeduped = list => {
+      if (!Array.isArray(list)) return;
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue;
+        const title = String(item.comment || item.title || '').trim();
+        const bodyHead = String(item.content || item.entry || '').trim().slice(0, 80);
+        const sig = `${title}::${bodyHead}`;
+        if (sig !== '::' && seenKeys.has(sig)) continue;
+        seenKeys.add(sig);
+        entries.push(item);
+      }
+    };
+
     const charObj = ctx?.characters?.[ctx?.characterId];
-    const embedded = charObj?.data?.character_book?.entries;
-    if (Array.isArray(embedded) && embedded.length > 0) {
-      entries.push(...embedded);
-    } else if (embedded && typeof embedded === 'object') {
-      entries.push(...Object.values(embedded));
+    const bookNamesSet = new Set();
+    const primaryBook = charObj?.data?.extensions?.world;
+    if (typeof primaryBook === 'string' && primaryBook.trim()) {
+      bookNamesSet.add(primaryBook.trim());
     }
-    // Also read live bound worldbooks via TavernHelper (JS-Slash-Runner) if present
+    const chatBook = ctx?.chatMetadata?.world_info;
+    if (typeof chatBook === 'string' && chatBook.trim()) {
+      bookNamesSet.add(chatBook.trim());
+    }
+    // Also collect extra character lorebooks if exposed on context/settings
     try {
-      const th = globalThis?.TavernHelper;
-      if (th && typeof th.getCharWorldbookNames === 'function' && typeof th.getWorldbook === 'function') {
-        const namesObj = th.getCharWorldbookNames('current');
-        const bookNames = [
-          ...(namesObj?.primary ? [namesObj.primary] : []),
-          ...(Array.isArray(namesObj?.additional) ? namesObj.additional : []),
-        ].filter(Boolean);
-        for (const bName of bookNames.slice(0, 12)) {
-          const wb = await th.getWorldbook(bName);
-          if (Array.isArray(wb)) entries.push(...wb);
+      const charAvatar = charObj?.avatar;
+      const charLore = ctx?.worldInfo?.charLore || globalThis?.world_info?.charLore;
+      if (charAvatar && Array.isArray(charLore)) {
+        const matched = charLore.find(c => c && c.name === charAvatar);
+        if (Array.isArray(matched?.extraBooks)) {
+          for (const b of matched.extraBooks) {
+            if (typeof b === 'string' && b.trim()) bookNamesSet.add(b.trim());
+          }
         }
       }
     } catch {
       // non-fatal
     }
+    // Also collect via TavernHelper if installed
+    try {
+      const th = globalThis?.TavernHelper;
+      if (th && typeof th.getCharWorldbookNames === 'function') {
+        const namesObj = th.getCharWorldbookNames('current');
+        if (namesObj?.primary) bookNamesSet.add(String(namesObj.primary).trim());
+        if (Array.isArray(namesObj?.additional)) {
+          for (const b of namesObj.additional) {
+            if (typeof b === 'string' && b.trim()) bookNamesSet.add(b.trim());
+          }
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+
+    const extractEntries = wbData => {
+      if (!wbData) return [];
+      if (Array.isArray(wbData)) return wbData;
+      if (wbData.entries && Array.isArray(wbData.entries)) return wbData.entries;
+      if (wbData.entries && typeof wbData.entries === 'object') return Object.values(wbData.entries);
+      return [];
+    };
+
+    const bookNames = Array.from(bookNamesSet).slice(0, 12);
+    for (const bName of bookNames) {
+      let loaded = null;
+      // 1. Native SillyTavern loadWorldInfo(name)
+      try {
+        if (typeof ctx.loadWorldInfo === 'function') {
+          loaded = await ctx.loadWorldInfo(bName);
+        }
+      } catch {
+        loaded = null;
+      }
+      // 2. Direct native /api/worldinfo/get fallback
+      if (!loaded && typeof fetchImpl === 'function') {
+        try {
+          const headers = typeof ctx.getRequestHeaders === 'function'
+            ? ctx.getRequestHeaders()
+            : { 'Content-Type': 'application/json' };
+          const resp = await fetchImpl('/api/worldinfo/get', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ name: bName }),
+            cache: 'no-cache',
+          });
+          if (resp?.ok) loaded = await resp.json();
+        } catch {
+          loaded = null;
+        }
+      }
+      // 3. TavernHelper fallback
+      if (!loaded) {
+        try {
+          const th = globalThis?.TavernHelper;
+          if (th && typeof th.getWorldbook === 'function') {
+            loaded = await th.getWorldbook(bName);
+          }
+        } catch {
+          loaded = null;
+        }
+      }
+      pushDeduped(extractEntries(loaded));
+    }
+
+    // Finally append embedded character_book entries (deduped so live worldbook wins)
+    const embedded = charObj?.data?.character_book?.entries;
+    if (Array.isArray(embedded) && embedded.length > 0) {
+      pushDeduped(embedded);
+    } else if (embedded && typeof embedded === 'object') {
+      pushDeduped(Object.values(embedded));
+    }
+
     return entries;
   }
 
