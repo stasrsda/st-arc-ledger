@@ -348,6 +348,56 @@ describe('Observer (Review Focus #3a & Ruling 5)', () => {
     assert.ok(ledger.observations.every(o => typeof o.fact === 'string' && o.fact.trim().length > 0));
     assert.ok(ledger.observations.some(o => o.fact.includes('白景昭安抚母亲')));
   });
+
+  it('auto-enables SSE streaming for 抗截断 models and parses streamed OpenAI chunks cleanly', async () => {
+    const ledger = createEmptyLedger({ ledgerId: 'lg_sse', boundChatId: 'chat_sse' });
+    const chat = [
+      { name: 'User', is_user: true, mes: '我在西市买了一袋生石灰。' },
+      { name: 'AI', is_user: false, mes: '占位最新楼' },
+    ];
+
+    let capturedBody = null;
+    const ssePayload = [
+      'data: {"choices":[{"delta":{"content":"{\\"frame\\":\\"present\\","},"finish_reason":null}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"\\"observations\\":[{\\"id\\":\\"obs_sse_1\\",\\"fact\\":\\"主角在西市买了生石灰\\",\\"knownBy\\":[\\"user\\"]}]}" },"finish_reason":"stop"}]}\n\n',
+      'data: [DONE]\n\n',
+    ].join('');
+
+    const apiConfig = {
+      channel: 'direct',
+      baseUrl: 'https://mock-gcli.local/v1',
+      apiKey: 'sk-sse',
+      model: '抗截断-pg-gemini-4-argon',
+      maxRetries: 0,
+      fetchImpl: async (_url, opts) => {
+        capturedBody = JSON.parse(opts.body);
+        const enc = new TextEncoder().encode(ssePayload);
+        let sent = false;
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (k) => (String(k).toLowerCase() === 'content-type' ? 'text/event-stream' : null) },
+          body: {
+            getReader() {
+              return {
+                async read() {
+                  if (sent) return { done: true, value: undefined };
+                  sent = true;
+                  return { done: false, value: enc };
+                },
+              };
+            },
+          },
+        };
+      },
+    };
+
+    const res = await runObserverBatch({ ledger, chat, floors: [0], apiConfig });
+    assert.equal(capturedBody.stream, true, '抗截断-* model must automatically request stream: true');
+    assert.deepEqual(res.processedFloors, [0]);
+    assert.equal(ledger.observations.length, 1);
+    assert.equal(ledger.observations[0].fact, '主角在西市买了生石灰');
+  });
 });
 
 describe('Optional decisionRouter.auditWriteDraft (Pre-flight Ruling 3)', () => {

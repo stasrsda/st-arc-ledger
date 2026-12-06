@@ -99,7 +99,7 @@ function createDefaultSettingsV2() {
       apiKey: '',
       model: 'gpt-4o-mini',
       profileId: '',
-      timeoutMs: 90000,
+      timeoutMs: 180000,
     },
     reflectorApiConfig: {
       useSameAsObserver: true,

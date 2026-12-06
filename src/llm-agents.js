@@ -440,6 +440,88 @@ function isFatalNonRetryableError(err) {
   );
 }
 
+async function readOpenAISseResponse(res) {
+  const reader = res?.body?.getReader?.();
+  if (!reader) {
+    return res.json();
+  }
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let content = '';
+  let finishReason = 'stop';
+  let usage = null;
+  const toolCallsByIndex = new Map();
+
+  const processLine = rawLine => {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith('data:')) return;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === '[DONE]') return;
+    let chunk;
+    try {
+      chunk = JSON.parse(payload);
+    } catch {
+      return;
+    }
+    if (chunk?.usage && typeof chunk.usage === 'object') {
+      usage = chunk.usage;
+    }
+    const choice = Array.isArray(chunk?.choices) ? chunk.choices[0] : null;
+    if (!choice) return;
+    if (choice.finish_reason) finishReason = choice.finish_reason;
+    const delta = choice.delta || choice.message || {};
+    if (typeof delta.content === 'string') {
+      content += delta.content;
+    }
+    if (Array.isArray(delta.tool_calls)) {
+      for (const tc of delta.tool_calls) {
+        if (!tc || typeof tc !== 'object') continue;
+        const idx = Number.isInteger(tc.index) ? tc.index : toolCallsByIndex.size;
+        if (!toolCallsByIndex.has(idx)) {
+          toolCallsByIndex.set(idx, {
+            id: tc.id || `call_${idx}`,
+            type: 'function',
+            function: { name: '', arguments: '' },
+          });
+        }
+        const entry = toolCallsByIndex.get(idx);
+        if (tc.id) entry.id = tc.id;
+        if (tc.function?.name) entry.function.name += tc.function.name;
+        if (tc.function?.arguments) entry.function.arguments += tc.function.arguments;
+      }
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() || '';
+    for (const line of lines) processLine(line);
+  }
+  if (buffer.trim()) {
+    for (const line of buffer.split(/\r?\n/)) processLine(line);
+  }
+
+  const toolCalls = Array.from(toolCallsByIndex.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([, v]) => v);
+
+  return {
+    choices: [
+      {
+        message: {
+          content,
+          ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+        },
+        finish_reason: finishReason,
+      },
+    ],
+    ...(usage ? { usage } : {}),
+  };
+}
+
 /**
  * Unified Dual-Channel Secondary LLM Caller with real retry, backoff, timeout, and race-token protection.
  * All transports (direct fetch, ST profile, and customTransport) go through the exact same retry/timeout loop.
@@ -456,7 +538,8 @@ export async function callSecondaryLLM({
   returnRawChoice = false,
 }) {
   const maxRetries = apiConfig.maxRetries ?? 2;
-  const timeoutMs = apiConfig.timeoutMs ?? 90000;
+  const defaultTimeout = (role === 'observer' || role === 'schema_bootstrap' || role === 'epoch_compactor') ? 180000 : 90000;
+  const timeoutMs = apiConfig.timeoutMs ?? defaultTimeout;
   const backoffBaseMs = apiConfig.backoffBaseMs ?? 400;
   let lastError = null;
 
@@ -536,10 +619,16 @@ export async function callSecondaryLLM({
         const headers = { 'Content-Type': 'application/json' };
         if (apiConfig.apiKey) headers.Authorization = `Bearer ${apiConfig.apiKey}`;
 
+        const modelName = apiConfig.model || 'gpt-4o-mini';
+        const useStream =
+          apiConfig.stream === true ||
+          (apiConfig.stream !== false && /抗截断|stream/i.test(modelName));
+
         const requestBody = {
-          model: apiConfig.model || 'gpt-4o-mini',
+          model: modelName,
           temperature: role === 'retriever' ? 0.1 : 0.2,
           max_tokens: apiConfig.maxTokens || (role === 'retriever' ? 8192 : (role === 'schema_bootstrap' ? 32768 : 16384)),
+          ...(useStream ? { stream: true } : {}),
           messages: [
             { role: 'system', content: systemPrompt },
             { role: 'user', content: userPrompt },
@@ -563,7 +652,10 @@ export async function callSecondaryLLM({
         if (!res.ok) {
           throw new Error(`HTTP ${res.status}: ${(await res.text()).slice(0, 180)}`);
         }
-        const data = await res.json();
+        const contentType = String(res.headers?.get?.('content-type') || '').toLowerCase();
+        const data = (useStream || contentType.includes('text/event-stream')) && res.body?.getReader
+          ? await readOpenAISseResponse(res)
+          : await res.json();
         rawResult = data;
         rawContent = data?.choices?.[0]?.message?.content || '';
       }
