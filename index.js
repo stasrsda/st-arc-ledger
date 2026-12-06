@@ -2056,7 +2056,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             if (!(o.knownBy || []).some(k => String(k).toLowerCase().includes(q))) return false;
           }
           return true;
-        });
+        }).slice().sort((a, b) => (a.sourceFloor ?? 0) - (b.sourceFloor ?? 0));
 
         body.innerHTML = `
           <div class="arc-toolbar">

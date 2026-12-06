@@ -314,6 +314,40 @@ describe('Observer (Review Focus #3a & Ruling 5)', () => {
     assert.equal(ledger.observations.find(o => o.id === 'obs_b3').verifiedQuotes[0].verified, true);
     assert.equal(ledger.floorIndex[3].status, 'archived');
   });
+
+  it('normalizes summary/content fallback for fact, drops empty observations, and deduplicates identical floor observations', async () => {
+    const ledger = createEmptyLedger({ ledgerId: 'lg_norm_obs', boundChatId: 'chat_norm' });
+    const chat = [
+      { name: '白景昭', is_user: true, mes: '“娘，挣钱的事，我来想办法，您只管等着就好。”我安抚完娘之后了解家里情况。' },
+      { name: 'AI', is_user: false, mes: '占位最新楼' },
+    ];
+
+    const apiConfig = {
+      maxRetries: 0,
+      customTransport: async () => ({
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              frame: 'present',
+              observations: [
+                { id: 'obs_0_a', fact: '', quoteRefs: ['M0.S1'], knownBy: ['user', 'p_su'] },
+                { id: 'obs_0_b', fact: '', quoteRefs: ['M0.S1'], knownBy: ['user'] },
+                { id: 'obs_0_c', summary: '白景昭安抚母亲并表示会想办法挣钱解决家用。', knownBy: ['user', 'p_su'] },
+                { id: 'obs_0_empty', fact: '', knownBy: ['user'] },
+              ],
+            }),
+          },
+          finish_reason: 'stop',
+        }],
+      }),
+    };
+
+    const res = await runObserverBatch({ ledger, chat, floors: [0], apiConfig });
+    assert.deepEqual(res.processedFloors, [0]);
+    assert.equal(ledger.observations.length, 2);
+    assert.ok(ledger.observations.every(o => typeof o.fact === 'string' && o.fact.trim().length > 0));
+    assert.ok(ledger.observations.some(o => o.fact.includes('白景昭安抚母亲')));
+  });
 });
 
 describe('Optional decisionRouter.auditWriteDraft (Pre-flight Ruling 3)', () => {

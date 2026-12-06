@@ -234,18 +234,28 @@ function normalizeFloorDraft(rawDelta, floorItem, floorSentenceMap, perFloorItem
     ? safe.observations
     : (Array.isArray(safe.observations_add) ? safe.observations_add : []);
 
-  const observations = rawObs
-    .filter(o => o && typeof o === 'object')
-    .map(o => {
-      const obsFrame = normalizeFrame(o.frame, frame);
-      const verifiedQuotes = verifyObservationQuotes(o, floorItem, floorSentenceMap, perFloorItemsByUid);
-      return {
-        ...o,
-        frame: obsFrame,
-        knownBy: Array.isArray(o.knownBy) ? [...o.knownBy] : ['user'],
-        verifiedQuotes,
-      };
+  const seenFloorFacts = new Set();
+  const observations = [];
+  for (const o of rawObs) {
+    if (!o || typeof o !== 'object') continue;
+    const obsFrame = normalizeFrame(o.frame, frame);
+    const verifiedQuotes = verifyObservationQuotes(o, floorItem, floorSentenceMap, perFloorItemsByUid);
+    let factText = String(o.fact ?? o.summary ?? o.content ?? o.description ?? o.text ?? '').trim();
+    if (!factText && verifiedQuotes.length > 0) {
+      factText = verifiedQuotes[0].text.slice(0, 120).trim();
+    }
+    if (!factText) continue;
+    const dedupKey = normalizeTextForCompare(factText);
+    if (dedupKey && seenFloorFacts.has(dedupKey)) continue;
+    if (dedupKey) seenFloorFacts.add(dedupKey);
+    observations.push({
+      ...o,
+      fact: factText,
+      frame: obsFrame,
+      knownBy: Array.isArray(o.knownBy) ? [...o.knownBy] : ['user'],
+      verifiedQuotes,
     });
+  }
 
   const draft = {
     frame,
@@ -333,9 +343,10 @@ function buildObserverSystemPrompt(isMultiFloor) {
     '2. 严格区分叙述框架 frame：present（当前主线现实）、dream（梦境）、flashback（回忆/闪回）、hypothetical（假设/推演）、ooc（场外）。非 present 楼层严禁输出 worldUpdates 或 customTableOps。',
     '3. 严格标注信息边界 visibility（spoken | private_to_subset | inner_only）与 knownBy（确切知晓该事实的角色 ID 列表，含 "user"）。',
     '4. 档案白话硬规范（禁八股）：fact、心境、态度、心结必须用平实客观的史官/刑侦档案短语，只记录具体言行、筹码与立场，严禁网文腔、成语堆砌或心理套话（❌「心中五味杂陈」「神色莫测」「一丝不易察觉的涟漪」→ ✅「因药库欠银戒备，暂观望」「当面答应借粮，要求三日后立字据」）。',
+    '5. observations[] 每项必填字段：{ "id": "obs_<楼层>_<序号>", "category": "event|promise|secret|state", "frame": "present", "visibility": "spoken|private_to_subset|inner_only", "knownBy": ["user", ...], "fact": "必填，一句完整客观事实摘要（严禁留空或改用其他字段名）", "quoteRefs": ["M0.S1"] }。短用户消息（1~2句）最多提炼 1 条观察，严禁拆成重复条目。',
     isMultiFloor
-      ? '5. 本次为多楼层批量提取，请按 { "floors": [ { "floor": 楼层号, "frame": "...", "peerSignals": [], "observations": [], "relations": [], "threads": [], "worldUpdates": {}, "customTableOps": [] } ] } 格式输出。'
-      : '5. 本次为单楼层提取，请按 { "frame": "...", "peerSignals": [], "observations": [], "relations": [], "threads": [], "worldUpdates": {}, "customTableOps": [] } 格式输出。',
+      ? '6. 本次为多楼层批量提取，请按 { "floors": [ { "floor": 楼层号, "frame": "...", "peerSignals": [], "observations": [], "relations": [], "threads": [], "worldUpdates": {}, "customTableOps": [] } ] } 格式输出，且必须覆盖输入 floors 中的每一楼。'
+      : '6. 本次为单楼层提取，请按 { "frame": "...", "peerSignals": [], "observations": [], "relations": [], "threads": [], "worldUpdates": {}, "customTableOps": [] } 格式输出。',
   ].join('\n');
 }
 
