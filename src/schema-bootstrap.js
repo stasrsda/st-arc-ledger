@@ -265,7 +265,7 @@ export async function proposeCardSchemas({
 2. 严禁重复追踪已在 skippedMvuFields 中列出的 MVU 变量字段！若某数值已由 MVU 管理，不要再为它建表或建列。
 3. 每张表必须拥有唯一 ASCII 标识 tableId（严格匹配 /^tbl_[a-zA-Z0-9_-]+$/）、非空 columns[]，以及存在于 columns[].key 中的 primaryKey。
 4. 可按需在 disableBuiltins 中列出本卡不需要的内置模块（如 "items" / "factions" / "locations"）。
-5. 可按需在 initialSeeds 中完整提供角色卡与世界书明确已存在的初始 peers、locations、factions，确保 JSON 完整闭合。`;
+5. 可按需在 initialSeeds 中完整提供角色卡与世界书明确已存在的初始 peers、locations、factions 以及已知人物之间的有向关系边 relations（含 user↔NPC 与 NPC↔NPC），确保 JSON 完整闭合。`;
 
   const userPrompt = JSON.stringify({
     characterCard: cardDigest,
@@ -290,9 +290,10 @@ export async function proposeCardSchemas({
       ],
       disableBuiltins: [],
       initialSeeds: {
-        peers: [{ id: 'peer_example', name: '角色名', tier: 'core', summary: '简介' }],
+        peers: [{ id: 'peer_example', name: '角色名', tier: 'core', summary: '简介', factionIds: ['fac_example'] }],
         locations: [{ id: 'loc_example', name: '地点名', status: '当前状态', description: '简介' }],
         factions: [{ id: 'fac_example', name: '势力名', stance: '立场', description: '简介' }],
+        relations: [{ fromId: 'peer_example', toId: 'user', label: '关系称谓（如义兄妹/未婚夫妻/上下属）', surfaceAttitude: '表面态度', innerAttitude: '内心真实态度' }],
       },
     },
   });
@@ -333,6 +334,7 @@ export async function proposeCardSchemas({
       peers: filterPlainObjects(rawSeeds.peers),
       locations: filterPlainObjects(rawSeeds.locations),
       factions: filterPlainObjects(rawSeeds.factions),
+      relations: filterPlainObjects(rawSeeds.relations),
     },
     skippedMvuFields,
   };
@@ -526,6 +528,53 @@ export function applySchemaProposal(ledger, proposal, { mode = 'append', selecte
     }
   }
 
+  // 4. Seed directed relations (User↔NPC & NPC↔NPC) without overwriting locked relations
+  if (!Array.isArray(ledger.relations)) ledger.relations = [];
+  const resolvePeerRef = ref => {
+    const raw = String(ref || '').trim();
+    if (!raw) return '';
+    if (raw === 'user' || raw === '主角' || raw === '{{user}}') return 'user';
+    if (ledger.peers[raw]) return raw;
+    const byName = Object.values(ledger.peers).find(
+      p => p && (p.name === raw || (Array.isArray(p.aliases) && p.aliases.includes(raw))),
+    );
+    return byName ? byName.id : raw;
+  };
+  const relFields = ['label', 'surfaceAttitude', 'innerAttitude', 'emotionalArc'];
+  for (const seed of Array.isArray(seeds.relations) ? seeds.relations : []) {
+    if (!seed || typeof seed !== 'object') continue;
+    const fromId = resolvePeerRef(seed.fromId ?? seed.from ?? seed.source);
+    const toId = resolvePeerRef(seed.toId ?? seed.to ?? seed.target);
+    if (!fromId || !toId || fromId === toId) continue;
+
+    const existing = ledger.relations.find(r => r.fromId === fromId && r.toId === toId);
+    if (existing) {
+      if (existing.userLocked === true) continue;
+      if (patchUnlockedFields(existing, seed, relFields)) {
+        seededCount++;
+      }
+    } else {
+      ledger.relations.push({
+        id: typeof seed.id === 'string' && seed.id.trim() ? seed.id.trim() : generateShortUid('rel'),
+        fromId,
+        toId,
+        label: String(seed.label || seed.relation || '关联').trim(),
+        surfaceAttitude: String(seed.surfaceAttitude || '').trim(),
+        innerAttitude: String(seed.innerAttitude || '').trim(),
+        emotionalArc: String(seed.emotionalArc || '').trim(),
+        openKnots: Array.isArray(seed.openKnots) ? seed.openKnots : [],
+        secretsWithheld: Array.isArray(seed.secretsWithheld) ? seed.secretsWithheld : [],
+        debtsAndPromises: Array.isArray(seed.debtsAndPromises) ? seed.debtsAndPromises : [],
+        sharedHabits: Array.isArray(seed.sharedHabits) ? seed.sharedHabits : [],
+        sourceFloor: null,
+        lockedFields: [],
+        fieldLockFloors: {},
+        userLocked: false,
+      });
+      seededCount++;
+    }
+  }
+
   ledger.staticPrefixSnapshot = null;
   ledger.updatedAt = Date.now();
 
@@ -612,4 +661,69 @@ export function importTableTemplates(ledger, jsonText, { mode = 'append' } = {})
   ledger.updatedAt = Date.now();
 
   return { importedTables };
+}
+
+/**
+ * Infers directed relations (User↔NPC & NPC↔NPC) for existing peers in a ledger
+ * using the character card, worldbook digest, MVU stat_data, and archived observations.
+ */
+export async function inferPeerRelations({
+  ledger,
+  characterCard,
+  worldInfoEntries = [],
+  apiConfig,
+  signal,
+} = {}) {
+  const peers = Object.values(ledger?.peers || {})
+    .filter(p => p && p.status !== 'merged')
+    .map(p => ({ id: p.id, name: p.name, tier: p.tier, summary: p.summary || '', factionIds: p.factionIds || [] }));
+  if (peers.length === 0) return { relations: [] };
+
+  const worldbookDigest = buildWorldbookDigest(worldInfoEntries, MAX_WORLDBOOK_DIGEST_CHARS);
+  const cardDigest = buildCharacterCardDigest(characterCard);
+  const recentObs = (ledger?.observations || []).slice(-30).map(o => `[F${o.sourceFloor}] ${o.fact}`);
+  const mvuRelHint = ledger?.mvuMirror?.statData?.人际网络 ?? ledger?.mvuMirror?.statData?.relations ?? null;
+
+  const systemPrompt = `你是 ArcLedger v2 的「人物谱系关系推演器」。
+请根据已有角色列表（peers）、角色卡/世界书设定、MVU 人际网络（如有）与近期观察，补全这些角色之间的有向关系边（包含 user↔角色 与 角色↔角色）。
+仅输出合法 JSON 对象：
+{
+  "relations": [
+    {
+      "fromId": "peer_id 或 user",
+      "toId": "peer_id 或 user",
+      "label": "简短2-5字关系称谓（如：未婚夫妻、义兄妹、上下属、母子、结拜大哥、宿敌）",
+      "surfaceAttitude": "表面态度",
+      "innerAttitude": "内心真实态度（客观短句，不写网文抒情）",
+      "openKnots": [],
+      "secretsWithheld": []
+    }
+  ]
+}
+注意：fromId/toId 优先严格使用下方 peers 中的 id 或 "user"；禁止编造设定里不存在的关系。`;
+
+  const userPrompt = JSON.stringify({
+    peers,
+    existingRelations: (ledger?.relations || []).map(r => ({ fromId: r.fromId, toId: r.toId, label: r.label })),
+    mvuSocialNetwork: mvuRelHint,
+    recentObservations: recentObs,
+    characterCard: cardDigest,
+    worldbookDigest,
+  });
+
+  const choice = await callSecondaryLLM({
+    role: 'schema_bootstrap',
+    systemPrompt,
+    userPrompt,
+    apiConfig,
+    signal,
+    returnRawChoice: true,
+  });
+  const refusal = detectSafetyRefusal(choice.content);
+  if (refusal.refused) {
+    throw new Error(`LLM safety refusal during relation inference (${refusal.matchedPattern})`);
+  }
+  const parsed = parseRobustJson(choice.content);
+  const relations = Array.isArray(parsed?.relations) ? parsed.relations.filter(x => x && typeof x === 'object') : [];
+  return { relations };
 }

@@ -28,6 +28,7 @@ import {
   applySchemaProposal,
   exportTableTemplates,
   importTableTemplates,
+  inferPeerRelations,
 } from './src/schema-bootstrap.js';
 import { runObserverBatch, runDialecticReflector } from './src/write-agents.js';
 import {
@@ -1246,6 +1247,25 @@ export function createArcLedgerController({
     return proposal;
   }
 
+  async function inferMissingRelations() {
+    const ctx = getContext();
+    if (!activeLedger) return { added: 0 };
+    const charObj = ctx?.characters?.[ctx?.characterId] || { name: ctx?.name2 || '角色', description: '' };
+    const worldInfoEntries = await collectBoundWorldbookEntries(ctx);
+    const { relations } = await inferPeerRelations({
+      ledger: activeLedger,
+      characterCard: charObj,
+      worldInfoEntries,
+      apiConfig: getEffectiveApiConfig('write'),
+    });
+    const before = (activeLedger.relations || []).length;
+    applySchemaProposal(activeLedger, { tables: [], initialSeeds: { relations } }, { mode: 'append' });
+    const after = (activeLedger.relations || []).length;
+    await persistLedger(activeLedger, { immediate: true });
+    emitStatusChange();
+    return { added: Math.max(0, after - before), total: after };
+  }
+
   async function confirmSchemaProposal(proposal, options = {}) {
     if (!activeLedger) {
       activeLedger = createEmptyLedger({ boundChatId: getContext()?.chatId || '' });
@@ -1462,6 +1482,7 @@ export function createArcLedgerController({
     undoLastDeleteTruncate,
     refreshStaticPrefix,
     runCardSchemaBootstrap,
+    inferMissingRelations,
     confirmSchemaProposal,
     abortCurrentRecall,
     resolveConflict,
@@ -1980,6 +2001,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             <button class="arc-btn ${peersViewMode === 'list' ? 'primary' : ''}" id="arc-peers-mode-list">📋 列表表格视图</button>
             ${peersViewMode === 'graph' ? `
               <input class="arc-input" id="arc-graph-search" style="flex:1;min-width:180px;" placeholder="输入人名、别名、阵营、身份搜索..." value="${escapeHtml(graphSearchQuery)}"/>
+              <button class="arc-btn primary" id="arc-graph-infer-rels">✨ AI 补全关系连线</button>
               <button class="arc-btn" id="arc-graph-center-user">🎯 回到主角</button>
               <button class="arc-btn" id="arc-graph-reset-zoom">🔄 重置缩放</button>
             ` : ''}
@@ -2652,6 +2674,21 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (el) {
           el.focus();
           el.setSelectionRange?.(el.value.length, el.value.length);
+        }
+      });
+      backdrop.querySelector('#arc-graph-infer-rels')?.addEventListener('click', async e => {
+        const btn = e.currentTarget;
+        const origText = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = '⏳ AI 推演关系连线中...';
+        try {
+          const res = await controller.inferMissingRelations();
+          alert(`已补全 ${res.added} 条有向关系边（当前共 ${res.total} 条）。`);
+          render();
+        } catch (err) {
+          alert(`补全关系失败: ${err.message}`);
+          btn.disabled = false;
+          btn.textContent = origText;
         }
       });
       backdrop.querySelector('#arc-graph-center-user')?.addEventListener('click', () => {
