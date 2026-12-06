@@ -1766,6 +1766,49 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (['cancelled', 'canceled', 'abandoned'].includes(s)) return 'dropped';
         return 'open';
       };
+      const THREAD_STATUS_ZH = {
+        open: '进行中',
+        armed: '待触发',
+        dormant: '休眠中',
+        resolved: '已回收',
+        dropped: '已放弃',
+      };
+      const THREAD_TYPE_ZH = {
+        plot_mystery: '剧情悬念',
+        promise: '约定承诺',
+        unfinished_action: '未完之事',
+        interrupted_talk: '中断对话',
+        emotional_knot: '情感心结',
+        secret: '隐秘线索',
+        conflict: '矛盾冲突',
+        debt: '欠账人情',
+        mystery: '剧情悬念',
+      };
+      const INTENSITY_ZH = { high: '高张力', medium: '中张力', low: '低张力' };
+      const OBS_CAT_ZH = {
+        event: '事件',
+        interaction: '互动',
+        promise: '承诺',
+        secret: '秘密',
+        state: '状态',
+        dialogue: '对话',
+        vision: '幻象',
+        conflict: '冲突',
+      };
+      const FRAME_ZH = {
+        present: '主线现实',
+        flashback: '回忆闪回',
+        dream: '梦境',
+        hypothetical: '假设推演',
+        ooc: '场外',
+      };
+      const TIER_ZH = { core: '核心人物', recurring: '常驻人物', transient: '初登场' };
+      const READ_MODE_ZH = {
+        pure_wide_prefix: '模式 1：纯宽前缀缓存',
+        hybrid_subagent: '模式 2：宽前缀 + 查档子代理',
+        native_main_tools: '模式 3：主模型原生工具',
+      };
+      const displayPeerName = pid => (pid === 'user' ? '主角' : (ledger.peers?.[pid]?.name || pid));
       const openThreads = (ledger.threads || []).filter(t => {
         const st = normThreadStatus(t.status);
         return st === 'open' || st === 'armed';
@@ -1817,32 +1860,32 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               <label class="arc-field">
                 <span>读取模式 (1 / 2 / 3 切换)</span>
                 <select class="arc-select" id="arc-cfg-readmode">
-                  <option value="pure_wide_prefix" ${settings.readMode === 'pure_wide_prefix' ? 'selected' : ''}>Mode 1: 纯宽前缀缓存 (0ms 零等待)</option>
-                  <option value="hybrid_subagent" ${settings.readMode === 'hybrid_subagent' ? 'selected' : ''}>Mode 2: 宽前缀 + 隔离查档子代理 (默认)</option>
-                  <option value="native_main_tools" ${settings.readMode === 'native_main_tools' ? 'selected' : ''}>Mode 3: 主模型原生 Function Calling</option>
+                  <option value="pure_wide_prefix" ${settings.readMode === 'pure_wide_prefix' ? 'selected' : ''}>模式 1：纯宽前缀缓存（0ms 零等待）</option>
+                  <option value="hybrid_subagent" ${settings.readMode === 'hybrid_subagent' ? 'selected' : ''}>模式 2：宽前缀 + 隔离查档子代理（默认）</option>
+                  <option value="native_main_tools" ${settings.readMode === 'native_main_tools' ? 'selected' : ''}>模式 3：主模型原生工具调用</option>
                 </select>
               </label>
               <label class="arc-field">
-                <span>前缀预算档位 (KV 缓存冻结区)</span>
+                <span>前缀预算档位（缓存冻结区）</span>
                 <select class="arc-select" id="arc-cfg-budget">
-                  <option value="light" ${settings.budgetPreset === 'light' ? 'selected' : ''}>轻盈 6k tokens</option>
-                  <option value="standard" ${settings.budgetPreset === 'standard' ? 'selected' : ''}>标准 18k tokens (推荐)</option>
-                  <option value="deep_sandbox" ${settings.budgetPreset === 'deep_sandbox' ? 'selected' : ''}>深度沙盒 45k tokens</option>
-                  <option value="custom" ${settings.budgetPreset === 'custom' ? 'selected' : ''}>自定义 tokens</option>
+                  <option value="light" ${settings.budgetPreset === 'light' ? 'selected' : ''}>轻盈 6,000 词元</option>
+                  <option value="standard" ${settings.budgetPreset === 'standard' ? 'selected' : ''}>标准 18,000 词元（推荐）</option>
+                  <option value="deep_sandbox" ${settings.budgetPreset === 'deep_sandbox' ? 'selected' : ''}>深度沙盒 45,000 词元</option>
+                  <option value="custom" ${settings.budgetPreset === 'custom' ? 'selected' : ''}>自定义预算</option>
                 </select>
               </label>
             </div>
             <div class="arc-grid-3" style="margin-top:8px;">
               <label class="arc-field">
-                <span>自定义预算 (仅 custom 生效)</span>
+                <span>自定义预算（仅选自定义时生效）</span>
                 <input class="arc-input" type="number" id="arc-cfg-custom-budget" value="${escapeHtml(settings.customBudgetTokens)}"/>
               </label>
               <label class="arc-field">
-                <span>Mode 2 隐式触发门控</span>
+                <span>模式 2 查档触发策略</span>
                 <select class="arc-select" id="arc-cfg-gate">
-                  <option value="auto" ${settings.subagentGateMode === 'auto' ? 'selected' : ''}>auto (组合门控自动触发)</option>
-                  <option value="always" ${settings.subagentGateMode === 'always' ? 'selected' : ''}>always (每轮必查)</option>
-                  <option value="manual" ${settings.subagentGateMode === 'manual' ? 'selected' : ''}>manual (仅手动)</option>
+                  <option value="auto" ${settings.subagentGateMode === 'auto' ? 'selected' : ''}>自动触发（组合门控）</option>
+                  <option value="always" ${settings.subagentGateMode === 'always' ? 'selected' : ''}>每轮必查</option>
+                  <option value="manual" ${settings.subagentGateMode === 'manual' ? 'selected' : ''}>仅手动</option>
                 </select>
               </label>
               <label class="arc-field">
@@ -1866,7 +1909,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                 </select>
               </label>
               <label class="arc-field">
-                <span>${settings.apiConfig.channel === 'profile' ? 'Connection Profile ID' : 'Model 名称'}</span>
+                <span>${settings.apiConfig.channel === 'profile' ? '酒馆连接预设 ID' : '模型名称'}</span>
                 <input class="arc-input" id="arc-api-model" list="arc-main-model-datalist" value="${escapeHtml(settings.apiConfig.channel === 'profile' ? settings.apiConfig.profileId : settings.apiConfig.model)}"/>
                 <datalist id="arc-main-model-datalist">
                   ${settings.apiConfig.channel === 'profile'
@@ -1875,11 +1918,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                 </datalist>
               </label>
               <label class="arc-field">
-                <span>Base URL</span>
+                <span>接口地址（Base URL）</span>
                 <input class="arc-input" id="arc-api-url" placeholder="https://api.example.com/v1" value="${escapeHtml(settings.apiConfig.baseUrl)}"/>
               </label>
               <label class="arc-field">
-                <span>API Key（密钥）</span>
+                <span>API 密钥</span>
                 <input class="arc-input" type="password" id="arc-api-key" placeholder="sk-..." value="${escapeHtml(settings.apiConfig.apiKey)}"/>
               </label>
             </div>
@@ -1956,9 +1999,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                 <label><input type="checkbox" id="arc-dr-enabled" ${settings.decisionRouterConfig.enabled ? 'checked' : ''}/> 启用决策路由</label>
                 <label><input type="checkbox" id="arc-dr-strict" ${settings.decisionRouterConfig.strictHaltOnError ? 'checked' : ''}/> 严格报错中断发送</label>
                 <select class="arc-select" id="arc-dr-provider">
-                  <option value="auto" ${(settings.decisionRouterConfig.provider || 'auto') === 'auto' ? 'selected' : ''}>provider: auto</option>
-                  <option value="gemini" ${settings.decisionRouterConfig.provider === 'gemini' ? 'selected' : ''}>provider: gemini</option>
-                  <option value="openai" ${settings.decisionRouterConfig.provider === 'openai' ? 'selected' : ''}>provider: openai</option>
+                  <option value="auto" ${(settings.decisionRouterConfig.provider || 'auto') === 'auto' ? 'selected' : ''}>协议：自动识别</option>
+                  <option value="gemini" ${settings.decisionRouterConfig.provider === 'gemini' ? 'selected' : ''}>协议：谷歌 Gemini</option>
+                  <option value="openai" ${settings.decisionRouterConfig.provider === 'openai' ? 'selected' : ''}>协议：OpenAI 兼容</option>
                 </select>
               </div>
               <div class="arc-grid-2">
@@ -1993,9 +2036,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                 <label><input type="checkbox" id="arc-emb-enabled" ${settings.embeddingRecallConfig.enabled ? 'checked' : ''}/> 启用向量召回</label>
                 <label><input type="checkbox" id="arc-emb-strict" ${settings.embeddingRecallConfig.strictHaltOnError ? 'checked' : ''}/> 严格报错中断发送</label>
                 <select class="arc-select" id="arc-emb-provider">
-                  <option value="auto" ${(settings.embeddingRecallConfig.provider || 'gemini') === 'auto' ? 'selected' : ''}>provider: auto</option>
-                  <option value="gemini" ${(settings.embeddingRecallConfig.provider || 'gemini') === 'gemini' ? 'selected' : ''}>provider: gemini</option>
-                  <option value="openai" ${settings.embeddingRecallConfig.provider === 'openai' ? 'selected' : ''}>provider: openai</option>
+                  <option value="auto" ${(settings.embeddingRecallConfig.provider || 'gemini') === 'auto' ? 'selected' : ''}>协议：自动识别</option>
+                  <option value="gemini" ${(settings.embeddingRecallConfig.provider || 'gemini') === 'gemini' ? 'selected' : ''}>协议：谷歌 Gemini</option>
+                  <option value="openai" ${settings.embeddingRecallConfig.provider === 'openai' ? 'selected' : ''}>协议：OpenAI 兼容</option>
                 </select>
               </div>
               <div class="arc-grid-2">
@@ -2081,37 +2124,37 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             <input class="arc-input" id="arc-obs-floor" style="width:90px;" placeholder="楼层 #" value="${escapeHtml(obsFloorFilter)}"/>
             <select class="arc-select" id="arc-obs-cat">
               <option value="ALL">全部分类</option>
-              ${categories.map(c => `<option value="${escapeHtml(c)}" ${obsCatFilter === c ? 'selected' : ''}>${escapeHtml(c)}</option>`).join('')}
+              ${categories.map(c => `<option value="${escapeHtml(c)}" ${obsCatFilter === c ? 'selected' : ''}>${escapeHtml(OBS_CAT_ZH[c] || c)}</option>`).join('')}
             </select>
             <select class="arc-select" id="arc-obs-frame">
-              <option value="ALL">全部框架 (frame)</option>
-              <option value="present" ${obsFrameFilter === 'present' ? 'selected' : ''}>present</option>
-              <option value="flashback" ${obsFrameFilter === 'flashback' ? 'selected' : ''}>flashback</option>
-              <option value="dream" ${obsFrameFilter === 'dream' ? 'selected' : ''}>dream</option>
-              <option value="hypothetical" ${obsFrameFilter === 'hypothetical' ? 'selected' : ''}>hypothetical</option>
-              <option value="ooc" ${obsFrameFilter === 'ooc' ? 'selected' : ''}>ooc</option>
+              <option value="ALL">全部叙述框架</option>
+              <option value="present" ${obsFrameFilter === 'present' ? 'selected' : ''}>主线现实</option>
+              <option value="flashback" ${obsFrameFilter === 'flashback' ? 'selected' : ''}>回忆闪回</option>
+              <option value="dream" ${obsFrameFilter === 'dream' ? 'selected' : ''}>梦境</option>
+              <option value="hypothetical" ${obsFrameFilter === 'hypothetical' ? 'selected' : ''}>假设推演</option>
+              <option value="ooc" ${obsFrameFilter === 'ooc' ? 'selected' : ''}>场外</option>
             </select>
-            <input class="arc-input" id="arc-obs-known" placeholder="按知情者 ID 筛选..." value="${escapeHtml(obsKnownFilter)}"/>
+            <input class="arc-input" id="arc-obs-known" placeholder="按知情者筛选..." value="${escapeHtml(obsKnownFilter)}"/>
             <button class="arc-btn primary" id="arc-add-obs">＋ 新增观察</button>
           </div>
           <table class="arc-table">
-            <thead><tr><th>ID / 楼层</th><th>分类 / 框架</th><th>事实摘要 & 原话校验</th><th>知情者 / 状态</th><th>操作</th></tr></thead>
+            <thead><tr><th>编号 / 楼层</th><th>分类 / 框架</th><th>事实摘要 & 原话校验</th><th>知情者 / 状态</th><th>操作</th></tr></thead>
             <tbody>
               ${filteredObs.map(o => `
                 <tr>
                   <td><strong>${escapeHtml(o.id)}</strong><br/><span class="arc-tag">#${o.sourceFloor ?? 0}楼</span></td>
-                  <td>${escapeHtml(o.category || 'event')}<br/><span class="arc-tag muted">${escapeHtml(o.frame || 'present')}</span></td>
+                  <td>${escapeHtml(OBS_CAT_ZH[o.category] || o.category || '事件')}<br/><span class="arc-tag muted">${escapeHtml(FRAME_ZH[o.frame || 'present'] || o.frame || '主线现实')}</span></td>
                   <td>
                     <input class="arc-input arc-obs-edit" data-id="${escapeHtml(o.id)}" style="width:100%" value="${escapeHtml(o.fact || '')}"/>
                     ${(o.verifiedQuotes || []).map(q => `
                       <div class="arc-quote">
-                        ${q.verified !== false ? '<span class="arc-tag ok">✓ verified</span>' : '<span class="arc-tag warn">? unverified</span>'}
+                        ${q.verified !== false ? '<span class="arc-tag ok">✓ 原文核验</span>' : '<span class="arc-tag warn">? 未匹配原文</span>'}
                         「${escapeHtml(q.text)}」
                       </div>
                     `).join('')}
                   </td>
                   <td>
-                    <div class="arc-muted">知情: ${escapeHtml((o.knownBy || []).join(', ') || '全员')}</div>
+                    <div class="arc-muted">知情: ${escapeHtml((o.knownBy || []).map(displayPeerName).join('、') || '全员')}</div>
                     ${o.pinned ? '<span class="arc-tag ok">📌 置顶</span>' : ''}
                     ${o.userLocked ? '<span class="arc-tag warn">🔒 P0锁</span>' : ''}
                   </td>
@@ -2141,7 +2184,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         const dormantPeers = peersArr.filter(p => p.status === 'dormant');
         const deceasedPeers = peersArr.filter(p => p.status === 'deceased');
         const peerNameOf = pid => {
-          if (pid === 'user') return '主角 (user)';
+          if (pid === 'user') return '主角';
           return ledger.peers?.[pid]?.name || pid;
         };
         const renderPeerCard = p => `
@@ -2149,20 +2192,20 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             <div class="arc-toolbar">
               <strong>${escapeHtml(p.name)}</strong>
               <span class="arc-tag muted">${escapeHtml(p.id)}</span>
-              ${p.status === 'deceased' ? '<span class="arc-tag danger">deceased</span>' : ''}
-              ${p.status === 'dormant' ? '<span class="arc-tag muted">dormant</span>' : ''}
+              ${p.status === 'deceased' ? '<span class="arc-tag danger">已故</span>' : ''}
+              ${p.status === 'dormant' ? '<span class="arc-tag muted">已休眠</span>' : ''}
               <span class="arc-tag">${escapeHtml((p.aliases || []).join(' / ') || '无别名')}</span>
               <select class="arc-select arc-peer-tier" data-id="${escapeHtml(p.id)}">
-                ${activeTiers.map(t => `<option value="${t}" ${(p.tier || 'recurring') === t ? 'selected' : ''}>${t}</option>`).join('')}
+                ${activeTiers.map(t => `<option value="${t}" ${(p.tier || 'recurring') === t ? 'selected' : ''}>${TIER_ZH[t] || t}</option>`).join('')}
               </select>
-              <button class="arc-btn arc-peer-lock" data-id="${escapeHtml(p.id)}">${p.userLocked ? '🔓 解除P0锁' : '🔒 字段P0锁'}</button>
+              <button class="arc-btn arc-peer-lock" data-id="${escapeHtml(p.id)}">${p.userLocked ? '🔓 解除锁定' : '🔒 锁定档案'}</button>
             </div>
             <div class="arc-grid-2">
-              <input class="arc-input arc-peer-summary" data-id="${escapeHtml(p.id)}" placeholder="人物概述 (summary)" value="${escapeHtml(p.summary || '')}"/>
-              <input class="arc-input arc-peer-mindset" data-id="${escapeHtml(p.id)}" placeholder="当前心态 (currentMindset)" value="${escapeHtml(p.currentMindset || '')}"/>
+              <input class="arc-input arc-peer-summary" data-id="${escapeHtml(p.id)}" placeholder="人物概述" value="${escapeHtml(p.summary || '')}"/>
+              <input class="arc-input arc-peer-mindset" data-id="${escapeHtml(p.id)}" placeholder="当前心态" value="${escapeHtml(p.currentMindset || '')}"/>
             </div>
             <div class="arc-muted" style="margin-top:4px;">
-              认知视界 (Epistemic): ${(p.epistemicNotes || []).map(n => escapeHtml(n.text || n)).join(' ； ') || '暂无特殊认知盲区'}
+              认知边界：${(p.epistemicNotes || []).map(n => escapeHtml(n.text || n)).join(' ； ') || '暂无特殊认知盲区'}
             </div>
           </div>
         `;
@@ -2208,8 +2251,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                   <button class="arc-btn arc-rel-lock" data-id="${escapeHtml(r.id)}" style="padding:2px 8px;font-size:11px;">${r.userLocked ? '🔓解锁' : '🔒P0锁'}</button>
                 </div>
                 <div class="arc-grid-2" style="gap:6px;">
-                  <input class="arc-input arc-rel-surface" data-id="${escapeHtml(r.id)}" placeholder="表面态度 (surfaceAttitude)" value="${escapeHtml(r.surfaceAttitude || '')}"/>
-                  <input class="arc-input arc-rel-inner" data-id="${escapeHtml(r.id)}" placeholder="内心真实态度 (innerAttitude)" value="${escapeHtml(r.innerAttitude || '')}"/>
+                  <input class="arc-input arc-rel-surface" data-id="${escapeHtml(r.id)}" placeholder="表面态度" value="${escapeHtml(r.surfaceAttitude || '')}"/>
+                  <input class="arc-input arc-rel-inner" data-id="${escapeHtml(r.id)}" placeholder="内心真实态度" value="${escapeHtml(r.innerAttitude || '')}"/>
                 </div>
                 ${openKnots.length > 0 ? `<div class="arc-muted" style="color:#fecaca;margin-top:4px;">🔥 未解心结: ${openKnots.map(k => escapeHtml(typeof k === 'string' ? k : (k?.desc || ''))).filter(Boolean).join('；')}</div>` : ''}
                 ${secrets.length > 0 ? `<div class="arc-muted" style="color:#ddd6fe;margin-top:4px;">🤫 隐瞒秘密: ${secrets.map(s => escapeHtml(typeof s === 'string' ? s : s.desc || '')).join('；')}</div>` : ''}
@@ -2260,20 +2303,20 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               if (list.length === 0) return '';
               return `
                 <div class="arc-card">
-                  <div class="arc-card-title"><span>人物分层：${tier.toUpperCase()} (${list.length})</span></div>
+                  <div class="arc-card-title"><span>人物分层：${TIER_ZH[tier] || tier} (${list.length})</span></div>
                   ${list.map(renderPeerCard).join('')}
                 </div>
               `;
             }),
             dormantPeers.length > 0 ? `
               <div class="arc-card">
-                <div class="arc-card-title"><span>休眠人物：DORMANT (${dormantPeers.length})</span></div>
+                <div class="arc-card-title"><span>休眠人物 (${dormantPeers.length})</span></div>
                 ${dormantPeers.map(renderPeerCard).join('')}
               </div>
             ` : '',
             deceasedPeers.length > 0 ? `
               <div class="arc-card">
-                <div class="arc-card-title"><span>已故人物：DECEASED (${deceasedPeers.length})</span></div>
+                <div class="arc-card-title"><span>已故人物 (${deceasedPeers.length})</span></div>
                 ${deceasedPeers.map(renderPeerCard).join('')}
               </div>
             ` : '',
@@ -2349,27 +2392,28 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               const items = (ledger.threads || []).filter(t => normThreadStatus(t.status) === st);
               return `
                 <div class="arc-kanban-col">
-                  <div class="arc-kanban-hdr"><span>${st.toUpperCase()}</span><span>${items.length}</span></div>
+                  <div class="arc-kanban-hdr"><span>${THREAD_STATUS_ZH[st] || st}</span><span>${items.length}</span></div>
                   ${items.map(t => {
                     const title = t.title || t.summary || t.context || t.id;
                     const detail = t.detail || '';
                     const cues = Array.isArray(t.triggerCues) && t.triggerCues.length > 0
                       ? t.triggerCues.join('、')
                       : (t.triggerCondition || t.resolveCondition || '-');
-                    const peersText = (t.involvedPeers || t.owners || []).join(', ');
+                    const peersText = (t.involvedPeers || t.owners || []).map(displayPeerName).join('、');
+                    const rawType = t.type || t.kind || 'plot_mystery';
                     return `
                     <div class="arc-card" style="padding:8px;margin-bottom:8px;">
                       <div style="font-size:12px;font-weight:600;margin-bottom:4px;">
-                        <span class="arc-tag muted">${escapeHtml(t.type || t.kind || 'plot_mystery')}</span>
+                        <span class="arc-tag muted">${escapeHtml(THREAD_TYPE_ZH[rawType] || rawType)}</span>
                         ${escapeHtml(title)}
                       </div>
                       ${detail ? `<div class="arc-muted" style="margin-bottom:4px;">${escapeHtml(detail)}</div>` : ''}
                       <div class="arc-muted" style="margin-bottom:4px;">触发线索: ${escapeHtml(cues)}${peersText ? ` | 涉及: ${escapeHtml(peersText)}` : ''}</div>
                       <div style="display:flex;gap:4px;flex-wrap:wrap;">
                         <select class="arc-select arc-th-status" data-id="${escapeHtml(t.id)}" style="padding:2px 4px;font-size:11px;">
-                          ${statuses.map(s => `<option value="${s}" ${st === s ? 'selected' : ''}>${s}</option>`).join('')}
+                          ${statuses.map(s => `<option value="${s}" ${st === s ? 'selected' : ''}>${THREAD_STATUS_ZH[s] || s}</option>`).join('')}
                         </select>
-                        <button class="arc-btn arc-th-lock" data-id="${escapeHtml(t.id)}" style="padding:2px 6px;font-size:11px;">${t.userLocked ? '🔓' : '🔒P0'}</button>
+                        <button class="arc-btn arc-th-lock" data-id="${escapeHtml(t.id)}" style="padding:2px 6px;font-size:11px;">${t.userLocked ? '🔓解锁' : '🔒锁定'}</button>
                       </div>
                     </div>
                   `;
@@ -2388,7 +2432,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                     <tr>
                       <td><strong>${escapeHtml(k.fromName)} ➔ ${escapeHtml(k.toName)}</strong></td>
                       <td>${escapeHtml(k.desc)}</td>
-                      <td><span class="arc-tag ${k.intensity === 'high' ? 'warn' : 'muted'}">${escapeHtml(k.intensity)}</span></td>
+                      <td><span class="arc-tag ${k.intensity === 'high' ? 'warn' : 'muted'}">${escapeHtml(INTENSITY_ZH[k.intensity] || k.intensity)}</span></td>
                     </tr>
                   `).join('')}
                 </tbody>
@@ -2405,7 +2449,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             <div class="arc-card">
               <div class="arc-card-title"><span>📍 当前场景与世界状态</span></div>
               <div class="arc-muted">时间: ${escapeHtml(ss.storyTime || '-')} | 地点: ${escapeHtml(ss.location || '-')} | 氛围: ${escapeHtml(ss.atmosphere || '-')}</div>
-              <div class="arc-muted" style="margin-top:4px;">在场人物: ${escapeHtml((ss.presentPeers || []).join(', ') || '-')}</div>
+              <div class="arc-muted" style="margin-top:4px;">在场人物：${escapeHtml((ss.presentPeers || []).map(displayPeerName).join('、') || '-')}</div>
               <div class="arc-muted" style="margin-top:4px;">地点 (${(ledger.worldState?.locations || []).length}) · 势力 (${(ledger.worldState?.factions || []).length}) · 物品 (${(ledger.worldState?.items || []).length})</div>
             </div>
             <div class="arc-card">
@@ -2497,20 +2541,20 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               <button class="arc-btn primary" id="arc-refresh-static">🔄 立即刷新静态快照</button>
             </div>
             <div class="arc-toolbar">
-              <span class="arc-tag">生效模式: ${escapeHtml(compiled.effectiveReadMode)}</span>
-              <span class="arc-tag ok">冻结楼层: #${compiled.frozenAtFloor}</span>
-              <span class="arc-tag">KV 缓存复用轮数: ${compiled.reusedTurns}</span>
-              <span class="arc-tag">静态 ${compiled.staticTokens}t / 动态 ${compiled.dynamicTokens}t (预算 ${compiled.budgetTokens}t)</span>
+              <span class="arc-tag">生效模式：${escapeHtml(READ_MODE_ZH[compiled.effectiveReadMode] || compiled.effectiveReadMode)}</span>
+              <span class="arc-tag ok">冻结楼层：#${compiled.frozenAtFloor}</span>
+              <span class="arc-tag">缓存复用轮数：${compiled.reusedTurns}</span>
+              <span class="arc-tag">静态 ${compiled.staticTokens} / 动态 ${compiled.dynamicTokens}（预算 ${compiled.budgetTokens}）</span>
             </div>
           </div>
 
           <div class="arc-grid-2">
             <div class="arc-card">
-              <div class="arc-card-title"><span>arc_ledger_static (冻结宽前缀)</span></div>
+              <div class="arc-card-title"><span>静态冻结宽前缀（主记忆区）</span></div>
               <pre class="arc-pre">${escapeHtml(compiled.staticText || '(空)')}</pre>
             </div>
             <div class="arc-card">
-              <div class="arc-card-title"><span>arc_ledger_dynamic (@D${settings.injectionDepth} 易变动态注入)</span></div>
+              <div class="arc-card-title"><span>动态实时注入（深度 @D${settings.injectionDepth}）</span></div>
               <pre class="arc-pre">${escapeHtml(compiled.dynamicText || '(空)')}</pre>
             </div>
           </div>
