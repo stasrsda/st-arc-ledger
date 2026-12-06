@@ -81,6 +81,7 @@ function createDefaultSettingsV2() {
     autoArchiveEnabled: true,
     archiveEveryNFloors: 1,
     skipLatestFloor: true,
+    requestTimeoutSec: 600,
     useNativeRegex: true,
     customRegexPatterns: [],
     mvuDedup: true,
@@ -90,7 +91,7 @@ function createDefaultSettingsV2() {
       apiKey: '',
       model: 'gpt-4o-mini',
       profileId: '',
-      timeoutMs: 90000,
+      timeoutMs: 600000,
     },
     observerApiConfig: {
       useSameAsMain: true,
@@ -108,7 +109,7 @@ function createDefaultSettingsV2() {
       apiKey: '',
       model: 'gpt-4o-mini',
       profileId: '',
-      timeoutMs: 90000,
+      timeoutMs: 600000,
     },
     decisionRouterConfig: {
       ...DEFAULT_DECISION_ROUTER_CONFIG,
@@ -2032,6 +2033,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                 <span>周期反思 Reflector 间隔（0 = 关闭，确保每次填表仅 1 次副 API 请求）</span>
                 <input class="arc-input" type="number" id="arc-cfg-reflector-interval" min="0" max="100" style="width:76px;" value="${escapeHtml(Number.isFinite(Number(settings.reflectorInterval)) ? Math.max(0, Number(settings.reflectorInterval)) : 0)}"/>
               </label>
+              <label class="arc-field" style="flex-direction:row;align-items:center;gap:8px;">
+                <span>全局请求超时（秒，默认 600s = 10 分钟）</span>
+                <input class="arc-input" type="number" id="arc-cfg-timeout-sec" min="10" max="3600" style="width:86px;" value="${escapeHtml(Math.max(10, Math.round((Number(settings.requestTimeoutSec) || Math.round((Number(settings.observerApiConfig?.timeoutMs) || 600000) / 1000)))))}"/>
+              </label>
             </div>
             <div class="arc-toolbar">
               <button class="arc-btn primary" id="arc-save-all-cfg">💾 保存全部配置</button>
@@ -2541,6 +2546,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         const modelOrProfile = backdrop.querySelector('#arc-api-model')?.value?.trim() || '';
         const useSame = Boolean(backdrop.querySelector('#arc-obs-same')?.checked);
         const reflUseSame = backdrop.querySelector('#arc-refl-same') ? Boolean(backdrop.querySelector('#arc-refl-same').checked) : true;
+        const timeoutSec = Math.max(10, Math.min(3600, Math.floor(Number(backdrop.querySelector('#arc-cfg-timeout-sec')?.value) || 600)));
+        const timeoutMs = timeoutSec * 1000;
         controller.updateSettings({
           enabled: Boolean(backdrop.querySelector('#arc-cfg-enabled')?.checked),
           readMode: backdrop.querySelector('#arc-cfg-readmode')?.value || 'hybrid_subagent',
@@ -2552,14 +2559,17 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           archiveEveryNFloors: Math.max(1, Math.min(50, Math.floor(Number(backdrop.querySelector('#arc-cfg-archive-every')?.value) || 1))),
           skipLatestFloor: Boolean(backdrop.querySelector('#arc-cfg-skip-latest')?.checked),
           reflectorInterval: Math.max(0, Math.min(100, Math.floor(Number(backdrop.querySelector('#arc-cfg-reflector-interval')?.value) || 0))),
+          requestTimeoutSec: timeoutSec,
           apiConfig: {
             channel,
             baseUrl: backdrop.querySelector('#arc-api-url')?.value?.trim() || '',
             apiKey: backdrop.querySelector('#arc-api-key')?.value?.trim() || '',
+            timeoutMs,
             ...(channel === 'profile' ? { profileId: modelOrProfile } : { model: modelOrProfile }),
           },
           observerApiConfig: {
             useSameAsMain: useSame,
+            timeoutMs,
             ...(!useSame ? {
               baseUrl: backdrop.querySelector('#arc-obs-url')?.value?.trim() || '',
               apiKey: backdrop.querySelector('#arc-obs-key')?.value?.trim() || '',
@@ -2568,6 +2578,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           },
           reflectorApiConfig: {
             useSameAsObserver: reflUseSame,
+            timeoutMs,
             ...(!reflUseSame ? {
               baseUrl: backdrop.querySelector('#arc-refl-url')?.value?.trim() || '',
               apiKey: backdrop.querySelector('#arc-refl-key')?.value?.trim() || '',
@@ -2581,6 +2592,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             baseUrl: backdrop.querySelector('#arc-dr-url')?.value?.trim() || '',
             model: backdrop.querySelector('#arc-dr-model')?.value?.trim() || '',
             apiKey: backdrop.querySelector('#arc-dr-key')?.value?.trim() || '',
+            timeoutMs,
           },
           embeddingRecallConfig: {
             enabled: Boolean(backdrop.querySelector('#arc-emb-enabled')?.checked),
@@ -2589,6 +2601,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             baseUrl: backdrop.querySelector('#arc-emb-url')?.value?.trim() || '',
             model: backdrop.querySelector('#arc-emb-model')?.value?.trim() || '',
             apiKey: backdrop.querySelector('#arc-emb-key')?.value?.trim() || '',
+            timeoutMs,
           },
         });
       };
@@ -2599,7 +2612,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         mainApiStatusMsg = '✅ 全部配置与密钥已保存';
         render();
       });
-      for (const sel of ['#arc-cfg-auto-archive', '#arc-cfg-archive-every', '#arc-cfg-skip-latest', '#arc-cfg-reflector-interval']) {
+      for (const sel of ['#arc-cfg-auto-archive', '#arc-cfg-archive-every', '#arc-cfg-skip-latest', '#arc-cfg-reflector-interval', '#arc-cfg-timeout-sec']) {
         backdrop.querySelector(sel)?.addEventListener('change', async () => {
           saveOverviewForm();
           await controller.syncWaterlineNow();

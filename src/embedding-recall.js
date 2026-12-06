@@ -29,7 +29,7 @@ export const DEFAULT_EMBEDDING_RECALL_CONFIG = Object.freeze({
   model: 'gemini-embedding-001',
   dimensions: 768,
   strictHaltOnError: false,
-  timeoutMs: 30000,
+  timeoutMs: 600000,
 });
 
 const GEMINI_DEFAULT_BASE = 'https://generativelanguage.googleapis.com/v1beta';
