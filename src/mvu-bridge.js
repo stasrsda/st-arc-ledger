@@ -47,15 +47,33 @@ export function extractStatDataFromMessage(message, swipeIdOverride = undefined)
   const swipeId = swipeIdOverride !== undefined ? swipeIdOverride : (message.swipe_id ?? 0);
 
   // Pattern 1: message.variables[swipeId].stat_data (TavernHelper / MVU standard per-swipe storage)
-  if (Array.isArray(message.variables) && message.variables[swipeId]?.stat_data) {
-    return message.variables[swipeId].stat_data;
+  if (Array.isArray(message.variables)) {
+    if (message.variables[swipeId]?.stat_data && typeof message.variables[swipeId].stat_data === 'object') {
+      return message.variables[swipeId].stat_data;
+    }
+    if (message.variables[0]?.stat_data && typeof message.variables[0].stat_data === 'object') {
+      return message.variables[0].stat_data;
+    }
+    for (let i = message.variables.length - 1; i >= 0; i--) {
+      if (message.variables[i]?.stat_data && typeof message.variables[i].stat_data === 'object') {
+        return message.variables[i].stat_data;
+      }
+    }
   }
-  // Pattern 2: message.variables.stat_data (object form)
-  if (message.variables && !Array.isArray(message.variables) && message.variables.stat_data) {
-    return message.variables.stat_data;
+  // Pattern 2: message.variables.stat_data or numeric-keyed object form
+  if (message.variables && !Array.isArray(message.variables)) {
+    if (message.variables.stat_data && typeof message.variables.stat_data === 'object') {
+      return message.variables.stat_data;
+    }
+    if (message.variables[String(swipeId)]?.stat_data && typeof message.variables[String(swipeId)].stat_data === 'object') {
+      return message.variables[String(swipeId)].stat_data;
+    }
+    if (message.variables['0']?.stat_data && typeof message.variables['0'].stat_data === 'object') {
+      return message.variables['0'].stat_data;
+    }
   }
   // Pattern 3: message.extra.variables.stat_data
-  if (message.extra?.variables?.stat_data) {
+  if (message.extra?.variables?.stat_data && typeof message.extra.variables.stat_data === 'object') {
     return message.extra.variables.stat_data;
   }
   return null;
@@ -71,7 +89,19 @@ export async function detectMVUEnvironment({ chat = [], chatMetadata = {}, world
   // 1. Check TavernHelper runtime API if present
   try {
     if (globalScope?.TavernHelper && typeof globalScope.TavernHelper.getVariables === 'function') {
-      const msgVars = await globalScope.TavernHelper.getVariables({ type: 'message' });
+      let msgVars = null;
+      try {
+        msgVars = await globalScope.TavernHelper.getVariables({ type: 'message', message_id: 'latest' });
+      } catch {
+        // fallback below
+      }
+      if (!msgVars?.stat_data) {
+        try {
+          msgVars = await globalScope.TavernHelper.getVariables({ type: 'message' });
+        } catch {
+          // ignore
+        }
+      }
       if (msgVars?.stat_data && typeof msgVars.stat_data === 'object') {
         latestStatData = msgVars.stat_data;
         source = 'TavernHelper.message';
@@ -105,12 +135,14 @@ export async function detectMVUEnvironment({ chat = [], chatMetadata = {}, world
     source = 'chatMetadata.variables';
   }
 
-  // 4. Static World Info [InitVar] / UpdateVariable check
+  // 4. Static World Info [InitVar] / [mvu_update] / UpdateVariable check
   const hasInitVarLore = Array.isArray(worldInfoEntries) && worldInfoEntries.some(entry => {
-    const comment = String(entry?.comment || entry?.uid || '');
+    const comment = String(entry?.comment || entry?.name || entry?.uid || '');
     const content = String(entry?.content || '');
     return (
       comment.includes('[InitVar]') ||
+      comment.includes('[mvu_update]') ||
+      comment.includes('MVU变量') ||
       content.includes('registerVariableSchema') ||
       content.includes('stat_data')
     );

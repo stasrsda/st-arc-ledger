@@ -576,11 +576,46 @@ export function createArcLedgerController({
     };
   }
 
+  async function collectBoundWorldbookEntries(ctx) {
+    if (!ctx) return [];
+    if (Array.isArray(ctx.worldInfoEntries) && ctx.worldInfoEntries.length > 0) {
+      return ctx.worldInfoEntries;
+    }
+    const entries = [];
+    const charObj = ctx?.characters?.[ctx?.characterId];
+    const embedded = charObj?.data?.character_book?.entries;
+    if (Array.isArray(embedded) && embedded.length > 0) {
+      entries.push(...embedded);
+    } else if (embedded && typeof embedded === 'object') {
+      entries.push(...Object.values(embedded));
+    }
+    // Also read live bound worldbooks via TavernHelper (JS-Slash-Runner) if present
+    try {
+      const th = globalThis?.TavernHelper;
+      if (th && typeof th.getCharWorldbookNames === 'function' && typeof th.getWorldbook === 'function') {
+        const namesObj = th.getCharWorldbookNames('current');
+        const bookNames = [
+          ...(namesObj?.primary ? [namesObj.primary] : []),
+          ...(Array.isArray(namesObj?.additional) ? namesObj.additional : []),
+        ].filter(Boolean);
+        for (const bName of bookNames.slice(0, 3)) {
+          const wb = await th.getWorldbook(bName);
+          if (Array.isArray(wb)) entries.push(...wb);
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+    return entries;
+  }
+
   async function refreshMvuMirror(ctx, ledger) {
     if (!ctx || !ledger) return null;
+    const worldInfoEntries = await collectBoundWorldbookEntries(ctx);
     const mvuEnv = await detectMVUEnvironment({
       chat: ctx.chat,
       chatMetadata: ctx.chatMetadata,
+      worldInfoEntries,
     });
     const prevStat = lastMvuStatData || ledger.mvuMirror?.statData || null;
     const currStat = mvuEnv?.statData || null;
@@ -761,6 +796,7 @@ export function createArcLedgerController({
     loadedLedger.sessionToken = generateShortUid('sess');
     activeLedger = loadedLedger;
     runtimeStatus.hasDeleteUndo = Boolean(activeLedger.undoBuffer?.snapshot);
+    await refreshMvuMirror(ctx, activeLedger);
 
     syncMode3Tools(ctx, activeLedger);
     runtimeStatus.state = 'idle';
@@ -1195,13 +1231,10 @@ export function createArcLedgerController({
       name: ctx?.name2 || '角色',
       description: '',
     };
-    const mvuResult = activeLedger?.mvuMirror || (ctx ? await detectMVUEnvironment({ chat: ctx.chat, chatMetadata: ctx.chatMetadata }) : null);
-    const worldInfoEntries =
-      Array.isArray(ctx?.worldInfoEntries) && ctx.worldInfoEntries.length > 0
-        ? ctx.worldInfoEntries
-        : (Array.isArray(charObj?.data?.character_book?.entries)
-            ? charObj.data.character_book.entries
-            : []);
+    const worldInfoEntries = await collectBoundWorldbookEntries(ctx);
+    const mvuResult =
+      (activeLedger && ctx ? await refreshMvuMirror(ctx, activeLedger) : null) ||
+      (ctx ? await detectMVUEnvironment({ chat: ctx.chat, chatMetadata: ctx.chatMetadata, worldInfoEntries }) : null);
     const proposal = await proposeCardSchemas({
       characterCard: charObj,
       worldInfoEntries,
@@ -1315,8 +1348,10 @@ export function createArcLedgerController({
     checks.push(`1. setExtensionPrompt 注入接口: ${typeof ctx?.setExtensionPrompt === 'function' ? '✅ 可用' : '⚠️ 缺失'}`);
     checks.push(`2. ConnectionManagerRequestService: ${ctx?.ConnectionManagerRequestService ? '✅ 可用' : 'ℹ️ 未启用（可使用独立直连）'}`);
     checks.push(`3. 原生 Function Calling (Mode 3): ${typeof ctx?.isToolCallingSupported === 'function' && ctx.isToolCallingSupported() && typeof ctx?.registerFunctionTool === 'function' ? '✅ 支持' : '⚠️ 当前未开启（将自动回退 Mode 2/1）'}`);
-    const mvu = ctx ? await detectMVUEnvironment({ chat: ctx.chat, chatMetadata: ctx.chatMetadata }) : { detected: false };
-    checks.push(`4. MVU 环境检测: ${mvu.detected ? `✅ 检测到 (${mvu.source})` : 'ℹ️ 未检测到（纯账本模式）'}`);
+    const wbEntries = ctx ? await collectBoundWorldbookEntries(ctx) : [];
+    const mvu = ctx ? await detectMVUEnvironment({ chat: ctx.chat, chatMetadata: ctx.chatMetadata, worldInfoEntries: wbEntries }) : { detected: false };
+    const topDomains = mvu.statData && typeof mvu.statData === 'object' ? Object.keys(mvu.statData).slice(0, 8).join(', ') : '';
+    checks.push(`4. MVU 环境检测: ${mvu.detected ? `✅ 检测到 (${mvu.source}${topDomains ? ` · 顶层域: ${topDomains}` : ''})` : 'ℹ️ 未检测到（纯账本模式）'}`);
     const t0 = Date.now();
     let storageOk = false;
     try {
@@ -1392,6 +1427,14 @@ export function createArcLedgerController({
     return water;
   }
 
+  async function refreshMvuNow() {
+    const ctx = getContext();
+    if (!ctx || !activeLedger) return null;
+    const mirror = await refreshMvuMirror(ctx, activeLedger);
+    emitStatusChange();
+    return mirror;
+  }
+
   function subscribeStatus(fn) {
     statusListeners.add(fn);
     return () => statusListeners.delete(fn);
@@ -1410,6 +1453,7 @@ export function createArcLedgerController({
     onChatChanged,
     onGenerateInterceptor,
     syncWaterlineNow,
+    refreshMvuNow,
     runBackfill,
     pauseBackfill,
     resumeBackfill,
@@ -1473,6 +1517,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     document.getElementById('arc-ledger-modal')?.remove();
     if (!controller.getActiveLedger() && !controller.getRuntimeStatus().sleeping) {
       await controller.onChatChanged();
+    } else if (!controller.getRuntimeStatus().sleeping) {
+      await controller.refreshMvuNow();
     }
 
     let activeTab = 'overview';
