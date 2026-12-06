@@ -78,6 +78,9 @@ function createDefaultSettingsV2() {
     injectionDepth: 1,
     reflectorInterval: 6,
     recentWindow: 12,
+    autoArchiveEnabled: true,
+    archiveEveryNFloors: 1,
+    skipLatestFloor: true,
     useNativeRegex: true,
     customRegexPatterns: [],
     mvuDedup: true,
@@ -640,6 +643,36 @@ export function createArcLedgerController({
     return ledger.mvuMirror;
   }
 
+  function getArchiveOptions() {
+    const settings = getSettings();
+    const rawEvery = Math.floor(Number(settings.archiveEveryNFloors));
+    return {
+      autoArchiveEnabled: settings.autoArchiveEnabled !== false,
+      archiveEveryNFloors: Number.isFinite(rawEvery) ? Math.max(1, Math.min(50, rawEvery)) : 1,
+      skipLatestFloor: settings.skipLatestFloor !== false,
+    };
+  }
+
+  function maybeScheduleAutoArchive(ctx, activeChat, water) {
+    const { autoArchiveEnabled, archiveEveryNFloors, skipLatestFloor } = getArchiveOptions();
+    if (!autoArchiveEnabled || backfillPaused || backfillRunning || inFlightWriteControllers.size > 0) {
+      return null;
+    }
+    const eligibleMax = getEligibleArchiveFloor(activeChat.length, { skipLatestFloor });
+    const eligiblePending = (water?.pendingFloors || []).filter(f => f <= eligibleMax);
+    if (eligiblePending.length < archiveEveryNFloors) {
+      return null;
+    }
+    const batchLimit = Math.max(6, archiveEveryNFloors);
+    return scheduleAsyncObserver({
+      ledger: activeLedger,
+      chatSnapshot: activeChat.slice(),
+      floors: eligiblePending.slice(0, batchLimit),
+      expectedSessionToken: activeLedger.sessionToken,
+      expectedChatId: ctx.chatId,
+    });
+  }
+
   function scheduleAsyncObserver({ ledger, chatSnapshot, floors, expectedSessionToken, expectedChatId }) {
     if (!ledger || !Array.isArray(floors) || floors.length === 0) return null;
     const writeApiCfg = getEffectiveApiConfig('write');
@@ -856,8 +889,9 @@ export function createArcLedgerController({
       return;
     }
 
-    // Step 1: Sync waterline against 0 .. chat.length - 2 (strictly skips latest floor chat.length - 1)
-    const water = syncWaterlineWithChat(activeLedger, cleanedRows);
+    // Step 1: Sync waterline (respects skipLatestFloor setting)
+    const { skipLatestFloor } = getArchiveOptions();
+    const water = syncWaterlineWithChat(activeLedger, cleanedRows, { skipLatestFloor });
     runtimeStatus.dirtyFloors = water.dirtyFloors || [];
     runtimeStatus.pendingFloors = water.pendingFloors || [];
     if (water.dirtyFloors.length === 0) {
@@ -867,18 +901,8 @@ export function createArcLedgerController({
       runtimeStatus.hasDeleteUndo = Boolean(activeLedger.undoBuffer?.snapshot);
     }
 
-    // Step 2: Schedule non-blocking async Observer on unarchived eligible floors
-    const eligibleMax = getEligibleArchiveFloor(activeChat.length);
-    const eligiblePending = (water.pendingFloors || []).filter(f => f <= eligibleMax);
-    if (eligiblePending.length > 0 && !backfillPaused && !backfillRunning) {
-      scheduleAsyncObserver({
-        ledger: activeLedger,
-        chatSnapshot: activeChat.slice(),
-        floors: eligiblePending.slice(0, 6),
-        expectedSessionToken: activeLedger.sessionToken,
-        expectedChatId: ctx.chatId,
-      });
-    }
+    // Step 2: Schedule non-blocking async Observer if autoArchiveEnabled & pending >= archiveEveryNFloors
+    maybeScheduleAutoArchive(ctx, activeChat, water);
 
     // Step 3: Resolve Mode 1 / 2 / 3 & sync native tools
     syncMode3Tools(ctx, activeLedger);
@@ -1049,8 +1073,9 @@ export function createArcLedgerController({
     const ledgerRef = activeLedger;
     const chatSnapshot = Array.isArray(ctx.chat) ? ctx.chat.slice() : [];
     const cleanedRows = cleanChatRange(chatSnapshot, 0, chatSnapshot.length - 1, buildCleanerOptions());
-    const water = syncWaterlineWithChat(ledgerRef, cleanedRows);
-    const eligibleMax = getEligibleArchiveFloor(chatSnapshot.length);
+    const { skipLatestFloor } = getArchiveOptions();
+    const water = syncWaterlineWithChat(ledgerRef, cleanedRows, { skipLatestFloor });
+    const eligibleMax = getEligibleArchiveFloor(chatSnapshot.length, { skipLatestFloor });
     const allPending = (water.pendingFloors || []).filter(f => f <= eligibleMax);
 
     backfillProgress = { processed: 0, total: allPending.length };
@@ -1136,7 +1161,7 @@ export function createArcLedgerController({
         const liveCtx = getContext();
         const liveChat = Array.isArray(liveCtx?.chat) ? liveCtx.chat : chatSnapshot;
         const postCleaned = cleanChatRange(liveChat, 0, liveChat.length - 1, buildCleanerOptions());
-        const postWater = syncWaterlineWithChat(ledgerRef, postCleaned);
+        const postWater = syncWaterlineWithChat(ledgerRef, postCleaned, { skipLatestFloor: getArchiveOptions().skipLatestFloor });
         runtimeStatus.pendingFloors = postWater.pendingFloors || [];
         runtimeStatus.dirtyFloors = postWater.dirtyFloors || [];
       }
@@ -1184,7 +1209,7 @@ export function createArcLedgerController({
     const ctx = getContext();
     if (ctx && Array.isArray(ctx.chat) && ctx.chat.length > 0) {
       const cleaned = cleanChatRange(ctx.chat, 0, ctx.chat.length - 1, buildCleanerOptions());
-      const water = syncWaterlineWithChat(activeLedger, cleaned);
+      const water = syncWaterlineWithChat(activeLedger, cleaned, { skipLatestFloor: getArchiveOptions().skipLatestFloor });
       runtimeStatus.pendingFloors = water.pendingFloors || [];
       runtimeStatus.dirtyFloors = water.dirtyFloors || [];
     } else {
@@ -1436,7 +1461,7 @@ export function createArcLedgerController({
     }
     await ensureNativeRegex();
     const cleaned = cleanChatRange(ctx.chat, 0, ctx.chat.length - 1, buildCleanerOptions());
-    const water = syncWaterlineWithChat(activeLedger, cleaned);
+    const water = syncWaterlineWithChat(activeLedger, cleaned, { skipLatestFloor: getArchiveOptions().skipLatestFloor });
     runtimeStatus.dirtyFloors = water.dirtyFloors || [];
     runtimeStatus.pendingFloors = water.pendingFloors || [];
     if (runtimeStatus.dirtyFloors.length === 0) {
@@ -1447,6 +1472,23 @@ export function createArcLedgerController({
       await persistLedger(activeLedger, { immediate: true });
     }
     emitStatusChange();
+    return water;
+  }
+
+  async function onMessageReceived() {
+    const ctx = getContext();
+    const settings = getSettings();
+    if (!settings.enabled || !ctx || ctx.groupId || !Array.isArray(ctx.chat) || ctx.chat.length === 0) {
+      return null;
+    }
+    if (!activeLedger) {
+      await onChatChanged();
+      if (runtimeStatus.sleeping || !activeLedger) return null;
+    }
+    await refreshMvuMirror(ctx, activeLedger);
+    const water = await syncWaterlineNow();
+    if (!water) return null;
+    maybeScheduleAutoArchive(ctx, ctx.chat, water);
     return water;
   }
 
@@ -1475,6 +1517,7 @@ export function createArcLedgerController({
     getLastCompiledSnapshot,
     onChatChanged,
     onGenerateInterceptor,
+    onMessageReceived,
     syncWaterlineNow,
     refreshMvuNow,
     runBackfill,
@@ -1543,6 +1586,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       await controller.onChatChanged();
     } else if (!controller.getRuntimeStatus().sleeping) {
       await controller.refreshMvuNow();
+    }
+    if (!controller.getRuntimeStatus().sleeping) {
+      await controller.syncWaterlineNow();
     }
 
     let activeTab = 'overview';
@@ -1881,10 +1927,27 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           </div>
 
           <div class="arc-card">
-            <div class="arc-card-title"><span>🌊 水位线 · 补档控制 · 砍头重填 · 宿主 5 项自检</span></div>
+            <div class="arc-card-title">
+              <span>📝 自动填表与水位线控制</span>
+              <span class="arc-muted">${settings.autoArchiveEnabled !== false ? `自动填表开启 · 每 ${Math.max(1, Number(settings.archiveEveryNFloors) || 1)} 楼一填 · ${settings.skipLatestFloor !== false ? '跳过最新楼' : '包含最新楼'}` : '自动填表已关闭（仅手动补档）'}</span>
+            </div>
+            <div class="arc-grid-3" style="margin-bottom:10px;">
+              <label class="arc-field">
+                <span>自动填表开关</span>
+                <div><input type="checkbox" id="arc-cfg-auto-archive" ${settings.autoArchiveEnabled !== false ? 'checked' : ''}/> 对话时后台自动归档填表</div>
+              </label>
+              <label class="arc-field">
+                <span>几楼一填（待归档达到此楼数触发）</span>
+                <input class="arc-input" type="number" id="arc-cfg-archive-every" min="1" max="50" value="${escapeHtml(Math.max(1, Number(settings.archiveEveryNFloors) || 1))}"/>
+              </label>
+              <label class="arc-field">
+                <span>最新楼不填开关</span>
+                <div><input type="checkbox" id="arc-cfg-skip-latest" ${settings.skipLatestFloor !== false ? 'checked' : ''}/> 跳过最新楼（方便随便 Swipe 刷卡）</div>
+              </label>
+            </div>
             <div class="arc-toolbar">
               <button class="arc-btn primary" id="arc-save-all-cfg">💾 保存全部配置</button>
-              <button class="arc-btn" id="arc-run-backfill" ${status.backfillRunning ? 'disabled' : ''}>▶️ 启动补档 (${status.pendingFloors.length} 待归档)</button>
+              <button class="arc-btn" id="arc-run-backfill" ${status.backfillRunning ? 'disabled' : ''}>▶️ 手动补档 (${status.pendingFloors.length} 待归档)</button>
               <button class="arc-btn warn" id="arc-toggle-pause">${status.backfillPaused ? '▶️ 恢复补档' : '⏸️ 暂停补档'}</button>
               <input class="arc-input" type="number" id="arc-refill-floor" style="width:90px;" value="0" min="0"/>
               <button class="arc-btn danger" id="arc-do-refill">✂️ 砍头重填</button>
@@ -2395,6 +2458,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           customBudgetTokens: Number(backdrop.querySelector('#arc-cfg-custom-budget')?.value) || 18000,
           subagentGateMode: backdrop.querySelector('#arc-cfg-gate')?.value || 'auto',
           useNativeRegex: Boolean(backdrop.querySelector('#arc-cfg-native-regex')?.checked),
+          autoArchiveEnabled: Boolean(backdrop.querySelector('#arc-cfg-auto-archive')?.checked),
+          archiveEveryNFloors: Math.max(1, Math.min(50, Math.floor(Number(backdrop.querySelector('#arc-cfg-archive-every')?.value) || 1))),
+          skipLatestFloor: Boolean(backdrop.querySelector('#arc-cfg-skip-latest')?.checked),
           apiConfig: {
             channel,
             baseUrl: backdrop.querySelector('#arc-api-url')?.value?.trim() || '',
@@ -2428,11 +2494,19 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         });
       };
 
-      backdrop.querySelector('#arc-save-all-cfg')?.addEventListener('click', () => {
+      backdrop.querySelector('#arc-save-all-cfg')?.addEventListener('click', async () => {
         saveOverviewForm();
+        await controller.syncWaterlineNow();
         mainApiStatusMsg = '✅ 全部配置与密钥已保存';
         render();
       });
+      for (const sel of ['#arc-cfg-auto-archive', '#arc-cfg-archive-every', '#arc-cfg-skip-latest']) {
+        backdrop.querySelector(sel)?.addEventListener('change', async () => {
+          saveOverviewForm();
+          await controller.syncWaterlineNow();
+          render();
+        });
+      }
       backdrop.querySelector('#arc-save-main-key')?.addEventListener('click', () => {
         saveOverviewForm();
         mainApiStatusMsg = '✅ 副 API 密钥与配置已保存';
@@ -3273,6 +3347,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           void controller.syncWaterlineNow();
         });
       }
+    }
+    if (ev.MESSAGE_RECEIVED) {
+      ctx.eventSource.on(ev.MESSAGE_RECEIVED, () => {
+        void controller.onMessageReceived();
+      });
     }
   }
 

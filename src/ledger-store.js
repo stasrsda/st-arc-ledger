@@ -561,9 +561,13 @@ export function createEmptyLedger({ ledgerId, boundChatId } = {}) {
   };
 }
 
-export function getEligibleArchiveFloor(chatLength) {
-  if (!Number.isFinite(chatLength) || chatLength < 2) return -1;
-  return Math.floor(chatLength) - 2;
+export function getEligibleArchiveFloor(chatLength, { skipLatestFloor = true } = {}) {
+  if (!Number.isFinite(chatLength)) return -1;
+  const len = Math.floor(chatLength);
+  if (skipLatestFloor) {
+    return len < 2 ? -1 : len - 2;
+  }
+  return len < 1 ? -1 : len - 1;
 }
 
 export function truncateFromFloor(ledger, fromFloor, { mode = 'delete', resetLocked = false } = {}) {
@@ -873,11 +877,11 @@ export function restoreLastDeleteUndo(ledger) {
   return true;
 }
 
-export function syncWaterlineWithChat(ledger, cleanedChatRows = []) {
+export function syncWaterlineWithChat(ledger, cleanedChatRows = [], { skipLatestFloor = true } = {}) {
   const rows = Array.isArray(cleanedChatRows) ? cleanedChatRows : [];
   const maxRowFloor = rows.length > 0 ? Math.max(...rows.map(r => Number(r.floor))) : -1;
   const chatLength = rows.length === 0 ? 0 : Math.max(rows.length, maxRowFloor + 1);
-  const eligibleFloor = getEligibleArchiveFloor(chatLength);
+  const eligibleFloor = getEligibleArchiveFloor(chatLength, { skipLatestFloor });
 
   const indexedFloors = Object.keys(ledger.floorIndex || {}).map(Number).filter(Number.isFinite);
   const maxIndexedFloor = indexedFloors.length > 0 ? Math.max(...indexedFloors) : -1;

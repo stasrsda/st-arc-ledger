@@ -578,4 +578,26 @@ test('Review Round 1 #5: Observation re-upsert preserves field-level P0 locks an
   assert.equal(obs.fieldLockFloors.fact, null);
 });
 
+test('getEligibleArchiveFloor & syncWaterlineWithChat respect skipLatestFloor option', () => {
+  assert.equal(getEligibleArchiveFloor(5), 3);
+  assert.equal(getEligibleArchiveFloor(5, { skipLatestFloor: true }), 3);
+  assert.equal(getEligibleArchiveFloor(5, { skipLatestFloor: false }), 4);
+  assert.equal(getEligibleArchiveFloor(1, { skipLatestFloor: true }), -1);
+  assert.equal(getEligibleArchiveFloor(1, { skipLatestFloor: false }), 0);
+
+  const ledger = createEmptyLedger({ ledgerId: 'lg_skip_latest', boundChatId: 'c_skip' });
+  const rows = [
+    { floor: 0, text: '零楼' },
+    { floor: 1, text: '一楼' },
+    { floor: 2, text: '二楼（最新楼）' },
+  ];
+
+  const withSkip = syncWaterlineWithChat(ledger, rows, { skipLatestFloor: true });
+  assert.deepEqual(withSkip.pendingFloors, [0, 1]);
+
+  const withoutSkip = syncWaterlineWithChat(ledger, rows, { skipLatestFloor: false });
+  assert.deepEqual(withoutSkip.pendingFloors, [0, 1, 2]);
+});
+
+
 

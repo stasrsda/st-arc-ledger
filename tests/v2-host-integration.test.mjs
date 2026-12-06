@@ -624,3 +624,60 @@ test('Task 10.9 (Review Round 1): Decision Router receives v2 thread schema (tit
   assert.deepEqual(applied.addedTables, ['tbl_sect_arts']);
   assert.equal(ledger.customTables.tbl_sect_arts?.schema?.tableId, 'tbl_sect_arts');
 });
+
+test('Auto-archive settings: autoArchiveEnabled, archiveEveryNFloors cadence, and skipLatestFloor toggle', async () => {
+  const { ctx } = createMockSTContext();
+  const storageAdapter = createStorageAdapter({ fetchImpl: null, debounceMs: 0 });
+  let observerCalls = 0;
+
+  const controller = createArcLedgerController({
+    getContext: () => ctx,
+    storageAdapter,
+    fetchImpl: async () => {
+      observerCalls++;
+      return createJsonResponse({
+        choices: [{ message: { content: JSON.stringify({ observations: [] }) } }],
+      });
+    },
+  });
+
+  // 1. autoArchiveEnabled: false -> no automatic observer call on generate or message received
+  controller.updateSettings({
+    readMode: 'pure_wide_prefix',
+    autoArchiveEnabled: false,
+    archiveEveryNFloors: 1,
+    skipLatestFloor: true,
+    apiConfig: {
+      channel: 'direct',
+      baseUrl: 'https://mock-obs.local/v1',
+      apiKey: 'sk-obs',
+      model: 'mock-obs',
+    },
+  });
+  await controller.onChatChanged();
+  await controller.onGenerateInterceptor(ctx.chat, 32000, () => {}, 'normal');
+  await controller.onMessageReceived();
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(observerCalls, 0, 'autoArchiveEnabled=false must not schedule automatic observer');
+
+  // 2. archiveEveryNFloors: 4 with only 3 eligible floors (chat.length=4, skipLatestFloor=true -> 0,1,2) -> does NOT trigger
+  controller.updateSettings({
+    autoArchiveEnabled: true,
+    archiveEveryNFloors: 4,
+    skipLatestFloor: true,
+  });
+  await controller.onMessageReceived();
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(observerCalls, 0, 'must wait until pendingFloors.length >= archiveEveryNFloors');
+  assert.deepEqual(controller.getRuntimeStatus().pendingFloors, [0, 1, 2]);
+
+  // 3. Turn off skipLatestFloor -> eligible floors become [0, 1, 2, 3] (4 >= 4) -> triggers automatic observer!
+  controller.updateSettings({
+    skipLatestFloor: false,
+  });
+  await controller.onMessageReceived();
+  await new Promise(r => setTimeout(r, 80));
+  assert.ok(observerCalls >= 1, 'skipLatestFloor=false should include latest floor and trigger observer when threshold is met');
+  assert.equal(controller.getActiveLedger().lastArchivedFloor, 3, 'latest floor #3 should be archived when skipLatestFloor=false');
+});
+
