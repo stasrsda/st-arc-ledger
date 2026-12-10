@@ -27,6 +27,8 @@ import {
   callSecondaryLLM,
   parseRobustJson,
   detectSafetyRefusal,
+  assertNotTruncated,
+  FOXFOLIO_ENVELOPE_RULE,
 } from './llm-agents.js';
 import {
   applyObserverDelta,
@@ -131,6 +133,8 @@ async function invokeAuditedLLM({
   if (isSessionTokenStale(ledger, expectedSessionToken)) {
     return { stale: true };
   }
+
+  assertNotTruncated(rawChoice, role);
 
   const safetyCheck = isSafetyOrEmptyChoice(rawChoice);
   if (safetyCheck.blocked) {
@@ -347,6 +351,7 @@ export function buildObserverSystemPrompt(isMultiFloor = true) {
     isMultiFloor
       ? '6. 本次为多楼层批量提取，请按 { "floors": [ { "floor": 楼层号, "frame": "...", "peerSignals": [], "observations": [], "relations": [], "threads": [], "worldUpdates": {}, "customTableOps": [] } ] } 格式输出，且必须覆盖输入 floors 中的每一楼。'
       : '6. 本次为单楼层提取，请按 { "frame": "...", "peerSignals": [], "observations": [], "relations": [], "threads": [], "worldUpdates": {}, "customTableOps": [] } 格式输出。',
+    `7. ${FOXFOLIO_ENVELOPE_RULE}`,
   ].join('\n');
 }
 
@@ -451,6 +456,35 @@ function buildObserverUserPrompt({ ledger, batchItems, annotatedText, mvuDeltasB
     ...(matchedWorldbookEntries ? { matchedWorldbookEntries } : {}),
     ...(Object.keys(mvuContext).length > 0 ? { mvuDeltasByFloor: mvuContext } : {}),
   });
+}
+
+const OBSERVER_RECOGNIZED_ROOT_KEYS = [
+  'floors',
+  'frame',
+  'observations',
+  'observations_add',
+  'peerSignals',
+  'peer_signals',
+  'relations',
+  'threads',
+  'threadsUpsert',
+  'worldUpdates',
+  'world_updates',
+  'customTableOps',
+  'custom_table_ops',
+];
+
+function validateObserverPayload(parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('LLM_SCHEMA_INVALID: Observer 返回结果不是合法对象，已拒绝写入');
+  }
+  const hasRecognizedKey = OBSERVER_RECOGNIZED_ROOT_KEYS.some(k => k in parsed);
+  if (!hasRecognizedKey) {
+    throw new Error('LLM_SCHEMA_INVALID: Observer 返回缺少规定字段（floors/observations/frame等），已拒绝写入');
+  }
+  if ('floors' in parsed && !Array.isArray(parsed.floors)) {
+    throw new Error('LLM_SCHEMA_INVALID: Observer 返回的 floors 字段不是数组，已拒绝写入');
+  }
 }
 
 function resolveBatchFloorDeltas(parsed, batchFloors) {
@@ -664,6 +698,15 @@ export async function runObserverBatch({
       continue;
     }
 
+    try {
+      validateObserverPayload(llmOutcome.parsed);
+    } catch (err) {
+      for (const f of batchFloors) {
+        result.errors.push({ floor: f, message: err?.message || 'Observer payload schema invalid' });
+      }
+      continue;
+    }
+
     const deltaByFloor = resolveBatchFloorDeltas(llmOutcome.parsed, batchFloors);
 
     for (const floorNum of batchFloors) {
@@ -751,6 +794,7 @@ export function buildReflectorSystemPrompt() {
     '2. 信息隔离：你只能使用本次输入中提供的该角色已知信息，不得臆测其不知情的秘密。',
     '3. 档案白话硬规范（禁 AI 八股）：currentMindset、surfaceAttitude、innerAttitude 必须为 15 字以内的白话档案短语，只写明确动机、顾虑或行为立场；严禁一切网文/心理描写套话与抽象成语（❌「心中泛起一丝不易察觉的涟漪」「眼神微沉、五味杂陈」「暗流涌动、心绪复杂」→ ✅「因药库欠银戒备，暂观望」「表面客套，防对方赖账」「认可对方能干，愿继续合作」）。',
     '4. 若确有状态更新，输出格式为：{ "peerId": "...", "status": "updated", "currentMindset": "≤15字白话短语", "summary": "可选精炼事实摘要", "epistemicNotes": [], "relationUpdates": [{ "fromId": "...", "toId": "...", "surfaceAttitude": "≤15字白话短语", "innerAttitude": "≤15字白话短语", "emotionalArc": "可选，严格依据既有亲疏关系与真实剧情归纳的客观演变（严禁套用‘初遇戒备’等固定模板）", "openKnots": [] }], "threadUpdates": [], "aliasProposals": [{ "fromId": "...", "toId": "...", "reason": "..." }] }。',
+    `5. ${FOXFOLIO_ENVELOPE_RULE}`,
   ].join('\n');
 }
 
@@ -759,6 +803,7 @@ export function buildEpochCompactorSystemPrompt() {
     '你是角色扮演记忆系统的「宏观篇章压缩器 (Epoch Compactor)」。请仅输出合法 JSON，严禁华丽文学腔或网文八股（严禁「风云突变」「暗流涌动」「命运的齿轮」等套话）。',
     '任务：用平实克制的史官/纪事档案体，将提供的早期观察记录浓缩为一个客观宏观篇章摘要，只保留时间/地点/人物/因果转折与代表性引言 ID。',
     '输出格式：{ "title": "简洁纪事标题", "summary": "客观纪事总结", "keyTurns": [], "consequences": [], "representativeQuoteIds": [] }。',
+    FOXFOLIO_ENVELOPE_RULE,
   ].join('\n');
 }
 
@@ -874,6 +919,7 @@ export async function runDialecticReflector({
     noNewAnomalyPeers: [],
     updatedRelations: 0,
     aliasProposals: [],
+    errors: [],
   };
 
   if (!ledger || !apiConfig) return emptyResult;
@@ -889,6 +935,7 @@ export async function runDialecticReflector({
   const relationUpdates = [];
   const threadUpdates = [];
   const aliasProposals = [];
+  const errors = [];
   let hadLlmWork = false;
 
   const lastReflFloor = Number.isInteger(ledger.lastReflectorFloor) ? ledger.lastReflectorFloor : -1;
@@ -926,14 +973,16 @@ export async function runDialecticReflector({
         ledger,
       });
     } catch (err) {
+      const msg = String(err?.message || '');
       if (
         err?.name === 'AssertionError' ||
         err?.code === 'ERR_ASSERTION' ||
         err?.code === 'STRICT_SLOT_HALT' ||
-        String(err?.message || '').startsWith('STRICT_SLOT_HALT')
+        msg.startsWith('STRICT_SLOT_HALT')
       ) {
         throw err;
       }
+      errors.push({ peerId: peer.id, message: msg || 'Reflector LLM call failed' });
       continue;
     }
 
@@ -1009,7 +1058,7 @@ export async function runDialecticReflector({
   }
 
   if (!hadLlmWork && !compactionOutcome.epoch) {
-    return emptyResult;
+    return { ...emptyResult, errors };
   }
 
   let updatePayload = {
@@ -1062,5 +1111,6 @@ export async function runDialecticReflector({
     updatedRelations: relationUpdates.length,
     ...(commitRes.createdEpochId ? { createdEpochId: commitRes.createdEpochId } : {}),
     aliasProposals,
+    errors,
   };
 }

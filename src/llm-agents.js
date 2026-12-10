@@ -33,28 +33,124 @@ const VALID_THREAD_KINDS = new Set([
 ]);
 const VALID_THREAD_UPDATE_STATUS = new Set(['resolved', 'dropped', 'dormant', 'open']);
 
-export function parseRobustJson(rawOutput) {
+export const FOXFOLIO_ENVELOPE_OPEN = '<foxfolio_json>';
+export const FOXFOLIO_ENVELOPE_CLOSE = '</foxfolio_json>';
+export const FOXFOLIO_ENVELOPE_RULE =
+  '【输出格式硬性规范】最终 JSON 必须完整包裹在 <foxfolio_json> 与 </foxfolio_json> 标签之间；标签外不要输出多余说明，也不要截断闭合标签 </foxfolio_json>。';
+
+const TRUNCATED_FINISH_REASONS = new Set(['length', 'max_tokens', 'stream_interrupted', 'incomplete']);
+
+/**
+ * Throws a non-retryable truncation error if the LLM response ended prematurely
+ * (token limit hit or SSE stream dropped before completion), preventing partial writes.
+ */
+export function assertNotTruncated(choice, role = 'llm') {
+  if (!choice || typeof choice !== 'object') return;
+  const reason = String(choice.finishReason || choice.finish_reason || '').trim().toLowerCase();
+  if (TRUNCATED_FINISH_REASONS.has(reason)) {
+    throw new Error(`LLM_OUTPUT_TRUNCATED: ${role} 回复被截断 (finish_reason=${reason})，已拒绝写入以防数据损坏`);
+  }
+}
+
+/**
+ * Extracts the first top-level balanced JSON object starting at firstBrace,
+ * respecting quoted strings and escape sequences. Throws LLM_OUTPUT_TRUNCATED
+ * if braces/brackets/strings remain unclosed at EOF.
+ */
+function extractBalancedJsonObject(str, firstBrace) {
+  let inString = false;
+  let escaped = false;
+  let curlyDepth = 0;
+  let squareDepth = 0;
+
+  for (let i = firstBrace; i < str.length; i++) {
+    const ch = str[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      curlyDepth += 1;
+    } else if (ch === '}') {
+      curlyDepth -= 1;
+      if (curlyDepth === 0 && squareDepth === 0) {
+        return str.slice(firstBrace, i + 1);
+      }
+      if (curlyDepth < 0) {
+        throw new Error('LLM_FORMAT_INVALID: JSON 花括号不匹配，拒绝写入');
+      }
+    } else if (ch === '[') {
+      squareDepth += 1;
+    } else if (ch === ']') {
+      squareDepth -= 1;
+      if (squareDepth < 0) {
+        throw new Error('LLM_FORMAT_INVALID: JSON 方括号不匹配，拒绝写入');
+      }
+    }
+  }
+
+  throw new Error('LLM_OUTPUT_TRUNCATED: JSON 对象或字符串未闭合，输出已截断，拒绝写入');
+}
+
+export function parseRobustJson(rawOutput, options = {}) {
   if (rawOutput && typeof rawOutput === 'object' && !Array.isArray(rawOutput)) return rawOutput;
+  const requireEnvelope = Boolean(options?.requireEnvelope);
   let s = String(rawOutput ?? '').trim();
-  if (!s) throw new Error('Empty LLM response');
+  if (!s) throw new Error('LLM_FORMAT_INVALID: Empty LLM response');
 
+  // Strip complete reasoning blocks; reject unclosed reasoning blocks as truncated output.
   s = s.replace(/<(think|thought)>[\s\S]*?<\/\1>/gi, '').trim();
+  if (/<(think|thought)>/i.test(s)) {
+    throw new Error('LLM_OUTPUT_TRUNCATED: 模型思考块 <think> 未闭合即中断，已拒绝写入');
+  }
 
-  const fenceMatch = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenceMatch) {
-    s = fenceMatch[1].trim();
+  // Project-specific envelope: <foxfolio_json>...</foxfolio_json>
+  const lower = s.toLowerCase();
+  const openIdx = lower.indexOf(FOXFOLIO_ENVELOPE_OPEN);
+  const closeIdx = lower.lastIndexOf(FOXFOLIO_ENVELOPE_CLOSE);
+  if (openIdx !== -1) {
+    if (closeIdx === -1 || closeIdx < openIdx) {
+      throw new Error('LLM_OUTPUT_TRUNCATED: 检测到 <foxfolio_json> 但缺少闭合标签 </foxfolio_json>，输出已截断，拒绝写入');
+    }
+    s = s.slice(openIdx + FOXFOLIO_ENVELOPE_OPEN.length, closeIdx).trim();
+  } else if (requireEnvelope) {
+    throw new Error('LLM_FORMAT_INVALID: 缺少项目专属格式标签 <foxfolio_json>...</foxfolio_json>，拒绝写入');
+  }
+
+  // Handle markdown code fences; detect unclosed fences as truncation.
+  if (s.includes('```')) {
+    const fenceMatch = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fenceMatch) {
+      s = fenceMatch[1].trim();
+    } else {
+      throw new Error('LLM_OUTPUT_TRUNCATED: Markdown 代码块未闭合，输出疑似被截断，拒绝写入');
+    }
   }
 
   const firstBrace = s.indexOf('{');
-  const lastBrace = s.lastIndexOf('}');
-  if (firstBrace !== -1 && lastBrace > firstBrace) {
-    s = s.slice(firstBrace, lastBrace + 1);
+  if (firstBrace === -1) {
+    throw new Error('LLM_FORMAT_INVALID: 回复中未找到合法 JSON 对象，拒绝写入');
   }
 
-  const cleaned = s.replace(/,\s*([}\]])/g, '$1');
-  const parsed = JSON.parse(cleaned);
+  const candidate = extractBalancedJsonObject(s, firstBrace);
+  const cleaned = candidate.replace(/,\s*([}\]])/g, '$1');
+  let parsed;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch (err) {
+    throw new Error(`LLM_FORMAT_INVALID: JSON 解析失败 (${err?.message || 'SyntaxError'})`);
+  }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('LLM JSON root must be an object');
+    throw new Error('LLM_FORMAT_INVALID: LLM JSON root must be an object');
   }
   return parsed;
 }
@@ -285,7 +381,11 @@ export function detectSafetyRefusal(text) {
   if (!trimmed) return { refused: false };
 
   // Structured JSON outputs (e.g. observer/archivist payloads) are never LLM refusal boilerplate.
-  if (trimmed.startsWith('{') || /^```(?:json)?\s*\{/i.test(trimmed)) {
+  if (
+    trimmed.startsWith('{') ||
+    /^```(?:json)?\s*\{/i.test(trimmed) ||
+    trimmed.toLowerCase().includes(FOXFOLIO_ENVELOPE_OPEN)
+  ) {
     try {
       parseRobustJson(trimmed);
       return { refused: false };
@@ -432,11 +532,15 @@ function normalizeRawChoiceResponse(raw) {
 }
 
 function isFatalNonRetryableError(err) {
+  const msg = String(err?.message || '');
   return (
     err?.name === 'AssertionError' ||
     err?.code === 'ERR_ASSERTION' ||
-    err?.message === 'ABORTED_BY_USER' ||
-    err?.message === 'RACE_GUARD_ABORTED'
+    msg === 'ABORTED_BY_USER' ||
+    msg === 'RACE_GUARD_ABORTED' ||
+    msg.startsWith('LLM_OUTPUT_TRUNCATED') ||
+    msg.startsWith('LLM_FORMAT_INVALID') ||
+    msg.startsWith('LLM_SCHEMA_INVALID')
   );
 }
 
@@ -448,7 +552,8 @@ async function readOpenAISseResponse(res) {
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
   let content = '';
-  let finishReason = 'stop';
+  let rawFinishReason = null;
+  let sawDone = false;
   let usage = null;
   const toolCallsByIndex = new Map();
 
@@ -456,7 +561,11 @@ async function readOpenAISseResponse(res) {
     const line = rawLine.trim();
     if (!line || !line.startsWith('data:')) return;
     const payload = line.slice(5).trim();
-    if (!payload || payload === '[DONE]') return;
+    if (!payload) return;
+    if (payload === '[DONE]') {
+      sawDone = true;
+      return;
+    }
     let chunk;
     try {
       chunk = JSON.parse(payload);
@@ -472,7 +581,7 @@ async function readOpenAISseResponse(res) {
     }
     const choice = Array.isArray(chunk?.choices) ? chunk.choices[0] : null;
     if (!choice) return;
-    if (choice.finish_reason) finishReason = choice.finish_reason;
+    if (choice.finish_reason) rawFinishReason = choice.finish_reason;
     const delta = choice.delta || choice.message || {};
     if (typeof delta.content === 'string') {
       content += delta.content;
@@ -511,6 +620,12 @@ async function readOpenAISseResponse(res) {
   const toolCalls = Array.from(toolCallsByIndex.entries())
     .sort((a, b) => a[0] - b[0])
     .map(([, v]) => v);
+
+  const finishReason =
+    rawFinishReason ||
+    (sawDone
+      ? (toolCalls.length > 0 ? 'tool_calls' : 'stop')
+      : (content || toolCalls.length > 0 ? 'stream_interrupted' : 'stop'));
 
   return {
     choices: [
@@ -663,9 +778,11 @@ export async function callSecondaryLLM({
 
       if (signal?.aborted) throw new Error('ABORTED_BY_USER');
       if (raceGuard && !raceGuard()) throw new Error('RACE_GUARD_ABORTED');
+      const normalized = normalizeRawChoiceResponse(rawResult);
       if (returnRawChoice) {
-        return normalizeRawChoiceResponse(rawResult);
+        return normalized;
       }
+      assertNotTruncated(normalized, role);
       return parseRobustJson(rawContent);
     } catch (err) {
       if (signal?.aborted && !timedOut) {

@@ -12,6 +12,8 @@ import {
   callSecondaryLLM,
   parseRobustJson,
   detectSafetyRefusal,
+  assertNotTruncated,
+  FOXFOLIO_ENVELOPE_RULE,
 } from './llm-agents.js';
 import {
   upsertCustomTableSchema,
@@ -20,6 +22,7 @@ import {
 } from './ledger-store.js';
 import { generateShortUid } from './message-key.js';
 
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const MAX_WORLDBOOK_DIGEST_CHARS = 6000;
 const VALID_COLUMN_TYPES = new Set(['string', 'number', 'boolean', 'enum', 'array']);
 const VALID_PEER_TIERS = new Set(['transient', 'recurring', 'core']);
@@ -187,7 +190,7 @@ function normalizeCustomTableSchema(raw, usedIds, index, defaultCreatedBy = 'ai_
   for (const col of rawCols) {
     if (!col || typeof col !== 'object') continue;
     const key = String(col.key || '').trim();
-    if (!key || seenColKeys.has(key)) continue;
+    if (!key || UNSAFE_KEYS.has(key) || seenColKeys.has(key)) continue;
     seenColKeys.add(key);
     const typeCandidate = String(col.type || 'string').trim().toLowerCase();
     columns.push({
@@ -264,7 +267,8 @@ export const DEFAULT_SCHEMA_BOOTSTRAP_PROMPT = `你是 ArcLedger v2 角色扮演
 4. 凡是以角色为主体的自定义表，第一列主键必须统一使用 key="peer_id"（label="人物标识"，严格映射到 knownPeers 中的 id，主角用 "user"），第二列使用 key="name"（label="姓名"），以便与人物关系网及 Observer 填表精确联动。
 5. 若用户要求为新建自定义表补齐初始数据行，请务必在对应表对象的 initialRows[]（或 initialSeeds.tableRows[tableId]）中按 columns[].key 填入从角色卡/世界书提炼的初始行；外貌、体态、衣着、配饰、经历等描写类字段应完整保留原文具体特征与细节，不要过度压缩成笼统短句。
 6. 可按需在 disableBuiltins 中列出本卡不需要的内置模块（如 "items" / "factions" / "locations"）。
-7. 可按需在 initialSeeds 中完整提供角色卡与世界书明确已存在的初始 peers、locations、factions 以及已知人物之间的有向关系边 relations（含 user↔NPC 与 NPC↔NPC），确保 JSON 完整闭合。`;
+7. 可按需在 initialSeeds 中完整提供角色卡与世界书明确已存在的初始 peers、locations、factions 以及已知人物之间的有向关系边 relations（含 user↔NPC 与 NPC↔NPC），确保 JSON 完整闭合。
+8. ${FOXFOLIO_ENVELOPE_RULE}`;
 
 export const DEFAULT_RELATION_INFER_PROMPT = `你是 ArcLedger v2 的「人物谱系关系推演器」。
 请根据已有角色列表（peers）、角色卡/世界书设定、MVU 人际网络（如有）与近期观察，补全这些角色之间的有向关系边（包含 user↔角色 与 角色↔角色）。
@@ -282,7 +286,8 @@ export const DEFAULT_RELATION_INFER_PROMPT = `你是 ArcLedger v2 的「人物�
     }
   ]
 }
-注意：fromId/toId 优先严格使用下方 peers 中的 id 或 "user"；禁止编造设定里不存在的关系。`;
+注意：fromId/toId 优先严格使用下方 peers 中的 id 或 "user"；禁止编造设定里不存在的关系。
+${FOXFOLIO_ENVELOPE_RULE}`;
 
 export const DEFAULT_TABLE_SEED_PROMPT = `你是 ArcLedger v2 的「自定义表初始数据补齐助手」。请仅输出合法 JSON，严禁额外解释或文学八股。
 任务：根据角色卡、世界书摘要和已有角色列表，为指定自定义表补齐初始数据行。
@@ -290,7 +295,8 @@ export const DEFAULT_TABLE_SEED_PROMPT = `你是 ArcLedger v2 的「自定义表
 1. 每行必须严格使用 schema.columns[].key 作为字段名，且必须包含主键 schema.primaryKey。
 2. 忠实从世界书与角色卡提取已有信息；世界书未写明的字段（如未知生辰/年龄）填「未明」或「初始状态」，严禁凭空编造。
 3. 细节保真原则：对于外貌、体态、五官、发型、衣着、配饰、胎记/特征、生平、演化记录等描写类列，必须尽可能完整保留世界书/角色卡中的全部具体细节、尺寸、饰物、衣色与特征描写（允许并鼓励写入数百字的多句长文本，严禁过度缩写成十几字的笼统概括）。
-4. 输出格式：{ "rows": [ { "<colKey>": "值", ... } ] }。`;
+4. 输出格式：{ "rows": [ { "<colKey>": "值", ... } ] }。
+5. ${FOXFOLIO_ENVELOPE_RULE}`;
 
 export async function proposeCardSchemas({
   characterCard,
@@ -381,20 +387,14 @@ export async function proposeCardSchemas({
     returnRawChoice: true,
   });
 
+  assertNotTruncated(choice, 'schema_bootstrap');
+
   const refusal = detectSafetyRefusal(choice.content);
   if (refusal.refused) {
     throw new Error(`LLM safety refusal during schema bootstrap (${refusal.matchedPattern})`);
   }
 
-  let parsed;
-  try {
-    parsed = parseRobustJson(choice.content);
-  } catch (err) {
-    if (choice.finishReason === 'length') {
-      throw new Error(`模型输出达到 max_tokens 上限被截断 (${err.message})`);
-    }
-    throw err;
-  }
+  const parsed = parseRobustJson(choice.content);
   const tables = normalizeTableList(parsed.tables, 'ai_bootstrap');
   const disableBuiltins = dedupeStrings(parsed.disableBuiltins ?? parsed.disabledBuiltins ?? []);
 
@@ -405,6 +405,7 @@ export async function proposeCardSchemas({
   const tableRows = {};
   if (rawSeeds.tableRows && typeof rawSeeds.tableRows === 'object') {
     for (const [tid, rows] of Object.entries(rawSeeds.tableRows)) {
+      if (UNSAFE_KEYS.has(tid)) continue;
       const clean = filterPlainObjects(rows);
       if (clean.length > 0) tableRows[tid] = clean;
     }
@@ -827,6 +828,7 @@ export async function inferPeerRelations({
     signal,
     returnRawChoice: true,
   });
+  assertNotTruncated(choice, 'relation_infer');
   const refusal = detectSafetyRefusal(choice.content);
   if (refusal.refused) {
     throw new Error(`LLM safety refusal during relation inference (${refusal.matchedPattern})`);
@@ -912,6 +914,7 @@ export async function seedCustomTableRows({
     signal,
     returnRawChoice: true,
   });
+  assertNotTruncated(choice, 'table_seed');
   const refusal = detectSafetyRefusal(choice.content);
   if (refusal.refused) {
     throw new Error(`LLM safety refusal during table row seeding (${refusal.matchedPattern})`);

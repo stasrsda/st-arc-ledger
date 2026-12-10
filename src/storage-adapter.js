@@ -26,6 +26,25 @@ function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+/**
+ * Defensive structural integrity check for persisted v2 ledger objects.
+ * Prevents corrupted local/remote snapshots from poisoning state or overwriting good backups.
+ */
+export function isStructurallyValidLedger(obj) {
+  if (!isPlainObject(obj)) return false;
+  if (obj.schemaVersion !== undefined && obj.schemaVersion !== SCHEMA_VERSION) return false;
+  const hasIdentity =
+    (typeof obj.ledgerId === 'string' && obj.ledgerId.trim().length > 0) ||
+    obj.schemaVersion === SCHEMA_VERSION;
+  if (!hasIdentity) return false;
+  if (obj.observations !== undefined && !Array.isArray(obj.observations)) return false;
+  if (obj.peers !== undefined && !isPlainObject(obj.peers)) return false;
+  if (obj.relations !== undefined && !Array.isArray(obj.relations)) return false;
+  if (obj.threads !== undefined && !Array.isArray(obj.threads)) return false;
+  if (obj.customTables !== undefined && !isPlainObject(obj.customTables)) return false;
+  return true;
+}
+
 function cloneValue(value) {
   if (typeof globalThis.structuredClone === 'function') {
     return globalThis.structuredClone(value);
@@ -419,15 +438,13 @@ export function createStorageAdapter({
       ? ref.fileName
       : toAsciiLedgerFileName(ref.ledgerId);
 
-    const [rawLocal, remoteLedger] = await Promise.all([
+    const [rawLocal, rawRemote] = await Promise.all([
       store.getLedger(ref.ledgerId),
       fetchRemoteLedger(fileName),
     ]);
 
-    const localLedger = isPlainObject(rawLocal) &&
-      (rawLocal.schemaVersion === undefined || rawLocal.schemaVersion === SCHEMA_VERSION)
-      ? rawLocal
-      : null;
+    const localLedger = isStructurallyValidLedger(rawLocal) ? rawLocal : null;
+    const remoteLedger = isStructurallyValidLedger(rawRemote) ? rawRemote : null;
 
     if (!localLedger && !remoteLedger) {
       return { status: 'empty', ledger: null, ref };
@@ -479,6 +496,15 @@ export function createStorageAdapter({
   async function saveLedger(ledger, { chatMetadata = null, currentChatId = undefined, immediate = false } = {}) {
     if (!isPlainObject(ledger)) {
       throw new Error('saveLedger requires a valid ledger object');
+    }
+    if (
+      (ledger.observations !== undefined && !Array.isArray(ledger.observations)) ||
+      (ledger.peers !== undefined && !isPlainObject(ledger.peers)) ||
+      (ledger.relations !== undefined && !Array.isArray(ledger.relations)) ||
+      (ledger.threads !== undefined && !Array.isArray(ledger.threads)) ||
+      (ledger.customTables !== undefined && !isPlainObject(ledger.customTables))
+    ) {
+      throw new Error('saveLedger refused: ledger container structure is corrupted');
     }
 
     let ledgerId = compactLedgerId(ledger.ledgerId || generateShortUid('lg'));

@@ -24,6 +24,15 @@ const ROW_META_KEYS = new Set([
   '_fieldBackups',
 ]);
 
+function escapeXmlAttr(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 export function isManagedDynamicWorldbook(bookName) {
   return typeof bookName === 'string' && bookName.startsWith(ARC_WORLDBOOK_PREFIX);
 }
@@ -175,7 +184,7 @@ function buildPeerEntryContent(ledger, peer, userName) {
 
   // 1. Basic identity & current mindset
   const basicLines = [
-    `<arc_character_evolution name="${name}" id="${peer.id}">`,
+    `<arc_character_evolution name="${escapeXmlAttr(name)}" id="${escapeXmlAttr(peer.id)}">`,
     `说明：以下为「${name}」在当前剧情中的动态演化、体态/外貌变化、关系历史与个人记忆；若与原世界书静态设定冲突，以本演化档案的最新记录为准。`,
     '',
     '【一、身份与当前状态】',
@@ -441,7 +450,13 @@ export async function syncDynamicWorldbookToHost({
     ledgerId: ledger.ledgerId,
     chatId: ctx.chatId,
   });
+  if (!isManagedDynamicWorldbook(bookName)) {
+    throw new Error(`安全拦截：拒绝写入非狐影笺托管的世界书 (${bookName})`);
+  }
   const built = buildDynamicWorldbookData(ledger, { userName });
+  if (!built?.entries || Object.keys(built.entries).length === 0) {
+    return { synced: false, reason: 'empty_entries' };
+  }
   const payload = { entries: built.entries };
 
   let saved = false;

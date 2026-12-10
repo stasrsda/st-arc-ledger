@@ -198,13 +198,28 @@ function isApiConfigured(cfg) {
   return Boolean(cfg.baseUrl);
 }
 
+const UNSAFE_SETTING_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 function deepMergeSettings(base, patch) {
   if (!patch || typeof patch !== 'object') return base;
-  const nestedKeys = ['apiConfig', 'observerApiConfig', 'reflectorApiConfig', 'decisionRouterConfig', 'embeddingRecallConfig', 'customPrompts'];
+  const nestedKeys = [
+    'apiConfig',
+    'observerApiConfig',
+    'reflectorApiConfig',
+    'epochApiConfig',
+    'decisionRouterConfig',
+    'embeddingRecallConfig',
+    'customPrompts',
+  ];
   for (const [k, v] of Object.entries(patch)) {
-    if (v === undefined) continue;
+    if (UNSAFE_SETTING_KEYS.has(k) || v === undefined) continue;
     if (nestedKeys.includes(k) && v && typeof v === 'object' && !Array.isArray(v)) {
-      base[k] = { ...(base[k] || {}), ...v };
+      const mergedNested = { ...(base[k] || {}) };
+      for (const [nk, nv] of Object.entries(v)) {
+        if (UNSAFE_SETTING_KEYS.has(nk) || nv === undefined) continue;
+        mergedNested[nk] = nv;
+      }
+      base[k] = mergedNested;
     } else {
       base[k] = v;
     }
@@ -324,8 +339,11 @@ export function createArcLedgerController({
     if (code === 401 || code === 403 || /unauthorized|invalid.?api.?key|forbidden|authentication|密钥无效/i.test(msg)) {
       return { code: code || 401, label: 'API 密钥无效或无权限' };
     }
-    if (/json|parse|unexpected token|syntaxerror|格式|max_tokens|截断|unterminated/i.test(msg)) {
-      return { code, label: '回复格式异常 / JSON 解析失败' };
+    if (/LLM_OUTPUT_TRUNCATED|stream_interrupted|max_tokens|截断|未闭合/i.test(msg)) {
+      return { code, label: '回复被截断（已拒绝写入以防数据损坏）' };
+    }
+    if (/LLM_FORMAT_INVALID|LLM_SCHEMA_INVALID|foxfolio_json|json|parse|unexpected token|syntaxerror|格式|unterminated/i.test(msg)) {
+      return { code, label: '回复格式不符合规范（已拒绝写入）' };
     }
     if (code === 504 || code === 524 || /timeout|timed.?out|LLM_TIMEOUT/i.test(msg)) {
       return { code: code || 504, label: '请求超时 / 网关断开' };
@@ -364,14 +382,13 @@ export function createArcLedgerController({
 
     try {
       const ctx = getContext();
-      const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
       const popupHtml = `
         <div style="text-align:left;line-height:1.6;">
-          <h3 style="margin:0 0 8px 0;">${esc(titleLine)}</h3>
+          <h3 style="margin:0 0 8px 0;">${escapeHtml(titleLine)}</h3>
           <div style="margin-bottom:8px;padding:8px 10px;border-radius:6px;background:rgba(185,28,28,0.12);border:1px solid rgba(239,68,68,0.35);word-break:break-word;font-family:monospace;font-size:12.5px;">
-            ${esc(entry.message)}
+            ${escapeHtml(entry.message)}
           </div>
-          ${entry.rawSnippet ? `<div style="font-size:12px;opacity:0.8;word-break:break-word;">响应片段：${esc(entry.rawSnippet.slice(0, 200))}</div>` : ''}
+          ${entry.rawSnippet ? `<div style="font-size:12px;opacity:0.8;word-break:break-word;">响应片段：${escapeHtml(entry.rawSnippet.slice(0, 200))}</div>` : ''}
           <div style="font-size:12px;opacity:0.75;margin-top:6px;">可在狐影笺工作台「1. 控制台与配置」检查模型槽配置，或在「6. 轨迹与注入预览」复制完整错误日志。</div>
         </div>
       `;
@@ -1086,6 +1103,18 @@ export function createArcLedgerController({
   function sanitizeLoadedLedger(ledger) {
     if (!ledger || typeof ledger !== 'object') return false;
     let changed = false;
+    // 0. Repair missing top-level containers if a partially corrupt snapshot was loaded
+    if (!ledger.peers || typeof ledger.peers !== 'object' || Array.isArray(ledger.peers)) { ledger.peers = {}; changed = true; }
+    if (!Array.isArray(ledger.observations)) { ledger.observations = []; changed = true; }
+    if (!Array.isArray(ledger.relations)) { ledger.relations = []; changed = true; }
+    if (!Array.isArray(ledger.threads)) { ledger.threads = []; changed = true; }
+    if (!Array.isArray(ledger.epochs)) { ledger.epochs = []; changed = true; }
+    if (!ledger.customTables || typeof ledger.customTables !== 'object' || Array.isArray(ledger.customTables)) { ledger.customTables = {}; changed = true; }
+    if (!ledger.floorIndex || typeof ledger.floorIndex !== 'object' || Array.isArray(ledger.floorIndex)) { ledger.floorIndex = {}; changed = true; }
+    if (!ledger.worldState || typeof ledger.worldState !== 'object' || Array.isArray(ledger.worldState)) {
+      ledger.worldState = { locations: [], factions: [], items: [], sceneState: { presentPeers: [] } };
+      changed = true;
+    }
     // 1. Purge nameless phantom peer_xxx_xxxx entries cached in IndexedDB from earlier peerId mismatch
     if (ledger.peers && typeof ledger.peers === 'object') {
       for (const [id, peer] of Object.entries(ledger.peers)) {
@@ -1446,6 +1475,9 @@ export function createArcLedgerController({
   }
 
   async function runBackfill({ batchSize = 20 } = {}) {
+    if (backfillRunning) {
+      return { processedFloors: [], skippedBySafety: [], errors: ['回填任务已在运行中'] };
+    }
     const ctx = getContext();
     if (!ctx || ctx.groupId || !activeLedger) return { processedFloors: [], skippedBySafety: [], errors: [] };
     const writeApiCfg = getEffectiveApiConfig('write');
@@ -1613,6 +1645,12 @@ export function createArcLedgerController({
 
   async function triggerTruncateRefill(floor, { resetLocked = false } = {}) {
     if (!activeLedger) return null;
+    // Abort any in-flight write/reflection jobs and rotate sessionToken before truncating
+    for (const ctrl of Array.from(inFlightWriteControllers)) {
+      try { ctrl.abort(); } catch {}
+    }
+    inFlightWriteControllers.clear();
+    activeLedger.sessionToken = generateShortUid('sess');
     const cutoff = Math.max(0, Math.floor(Number(floor) || 0));
     const res = truncateFromFloor(activeLedger, cutoff, { mode: 'refill', resetLocked: Boolean(resetLocked) });
     activeLedger.staticPrefixSnapshot = null;
@@ -1727,21 +1765,29 @@ export function createArcLedgerController({
   async function inferMissingRelations() {
     const ctx = getContext();
     if (!activeLedger) return { added: 0 };
+    const ledgerRef = activeLedger;
+    const expectedSessionToken = ledgerRef.sessionToken;
+    const ctrl = new AbortController();
+    inFlightWriteControllers.add(ctrl);
     const charObj = ctx?.characters?.[ctx?.characterId] || { name: ctx?.name2 || '角色', description: '' };
     const worldInfoEntries = await collectBoundWorldbookEntries(ctx);
     try {
       const { relations } = await inferPeerRelations({
-        ledger: activeLedger,
+        ledger: ledgerRef,
         characterCard: charObj,
         worldInfoEntries,
         customSystemPrompt: getSettings().customPrompts?.relationInfer || '',
         apiConfig: getEffectiveApiConfig('write'),
+        signal: ctrl.signal,
       });
-      const before = (activeLedger.relations || []).length;
-      applySchemaProposal(activeLedger, { tables: [], initialSeeds: { relations } }, { mode: 'append' });
-      const aliasesAdded = syncWorldbookAliasesToPeers(activeLedger, worldInfoEntries);
-      const after = (activeLedger.relations || []).length;
-      await persistLedger(activeLedger, { immediate: true });
+      if (ledgerRef !== activeLedger || ledgerRef.sessionToken !== expectedSessionToken || ctrl.signal.aborted) {
+        return { added: 0, stale: true };
+      }
+      const before = (ledgerRef.relations || []).length;
+      applySchemaProposal(ledgerRef, { tables: [], initialSeeds: { relations } }, { mode: 'append' });
+      const aliasesAdded = syncWorldbookAliasesToPeers(ledgerRef, worldInfoEntries);
+      const after = (ledgerRef.relations || []).length;
+      await persistLedger(ledgerRef, { immediate: true });
       emitStatusChange();
       return { added: Math.max(0, after - before), total: after, aliasesAdded };
     } catch (err) {
@@ -1750,24 +1796,34 @@ export function createArcLedgerController({
         message: err?.message || String(err),
       });
       throw err;
+    } finally {
+      inFlightWriteControllers.delete(ctrl);
     }
   }
 
   async function seedTableInitialRows(tableId) {
     const ctx = getContext();
     if (!activeLedger) return { added: 0, total: 0 };
+    const ledgerRef = activeLedger;
+    const expectedSessionToken = ledgerRef.sessionToken;
+    const ctrl = new AbortController();
+    inFlightWriteControllers.add(ctrl);
     const charObj = ctx?.characters?.[ctx?.characterId] || { name: ctx?.name2 || '角色', description: '' };
     const worldInfoEntries = await collectBoundWorldbookEntries(ctx);
     try {
       const res = await seedCustomTableRows({
-        ledger: activeLedger,
+        ledger: ledgerRef,
         tableId,
         characterCard: charObj,
         worldInfoEntries,
         customSystemPrompt: getSettings().customPrompts?.tableSeed || '',
         apiConfig: getEffectiveApiConfig('write'),
+        signal: ctrl.signal,
       });
-      await persistLedger(activeLedger, { immediate: true });
+      if (ledgerRef !== activeLedger || ledgerRef.sessionToken !== expectedSessionToken || ctrl.signal.aborted) {
+        return { added: 0, total: 0, stale: true };
+      }
+      await persistLedger(ledgerRef, { immediate: true });
       emitStatusChange();
       return res;
     } catch (err) {
@@ -1777,6 +1833,8 @@ export function createArcLedgerController({
         message: err?.message || String(err),
       });
       throw err;
+    } finally {
+      inFlightWriteControllers.delete(ctrl);
     }
   }
 
@@ -1836,24 +1894,35 @@ export function createArcLedgerController({
     const reflectApiCfg = getEffectiveApiConfig('reflect');
     if (!isApiConfigured(reflectApiCfg)) return { ran: false, error: '未配置反思模型 API' };
     const { decisionRouter } = buildEnhancementSlots();
-    const expectedSessionToken = activeLedger.sessionToken;
+    const ledgerRef = activeLedger;
+    const expectedSessionToken = ledgerRef.sessionToken;
+    const ctrl = new AbortController();
+    inFlightWriteControllers.add(ctrl);
     try {
       const res = await runDialecticReflector({
-        ledger: activeLedger,
-        currentFloor: Math.max(0, activeLedger.lastArchivedFloor ?? 0),
+        ledger: ledgerRef,
+        currentFloor: Math.max(0, ledgerRef.lastArchivedFloor ?? 0),
         apiConfig: reflectApiCfg,
         epochApiConfig: getEffectiveApiConfig('epoch'),
         decisionRouter,
-        staticBudgetTokens: getStaticCompileOptions(activeLedger).budgetTokens,
+        staticBudgetTokens: getStaticCompileOptions(ledgerRef).budgetTokens,
         expectedSessionToken,
         onlyTouchedPeers,
         customSystemPrompt: getSettings().customPrompts?.reflector || '',
         customEpochPrompt: getSettings().customPrompts?.epochCompactor || '',
+        signal: ctrl.signal,
       });
-      if (res?.ran && activeLedger.sessionToken === expectedSessionToken) {
-        activeLedger.lastReflectorFloor = activeLedger.lastArchivedFloor;
-        activeLedger.staticPrefixSnapshot = null;
-        await persistLedger(activeLedger, { immediate: true });
+      if (Array.isArray(res?.errors) && res.errors.length > 0) {
+        const firstErr = res.errors[0];
+        recordVisibleError({
+          slot: 'reflector',
+          message: `反思异常 (${firstErr?.peerId || 'peer'}): ${firstErr?.message || String(firstErr)}`,
+        });
+      }
+      if (res?.ran && ledgerRef === activeLedger && ledgerRef.sessionToken === expectedSessionToken && !ctrl.signal.aborted) {
+        ledgerRef.lastReflectorFloor = ledgerRef.lastArchivedFloor;
+        ledgerRef.staticPrefixSnapshot = null;
+        await persistLedger(ledgerRef, { immediate: true });
         emitStatusChange();
       }
       return res;
@@ -1863,6 +1932,8 @@ export function createArcLedgerController({
         message: err?.message || String(err),
       });
       throw err;
+    } finally {
+      inFlightWriteControllers.delete(ctrl);
     }
   }
 
@@ -2080,7 +2151,8 @@ function escapeHtml(s) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {

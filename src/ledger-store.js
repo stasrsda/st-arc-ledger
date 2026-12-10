@@ -15,6 +15,7 @@ const NON_PRESENT_FRAMES = new Set(['flashback', 'dream', 'hypothetical', 'ooc']
 const VALID_PEER_STATUSES = new Set(['active', 'dormant', 'deceased', 'merged']);
 const TIER_RANK = { transient: 0, recurring: 1, core: 2 };
 const ROW_META_KEYS = new Set(['sourceFloor', 'updatedFloor', 'lockedFields', 'fieldLockFloors', 'userLocked', 'updatedAt', '_fieldBackups']);
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function deepClone(value) {
   if (value === null || typeof value !== 'object') return value;
@@ -286,8 +287,8 @@ function mergeHabits(existingHabits, incomingHabits, floorNum) {
       if (raw.cue !== undefined) existing.cue = raw.cue;
       if (raw.behavior !== undefined) existing.behavior = raw.behavior;
       if (Number.isFinite(raw.cooldownFloors)) existing.cooldownFloors = raw.cooldownFloors;
-      if (raw.lastTriggeredFloor !== undefined) {
-        existing.lastTriggeredFloor = Math.max(existing.lastTriggeredFloor ?? -1, raw.lastTriggeredFloor);
+      if (raw.lastTriggeredFloor !== undefined && Number.isFinite(Number(raw.lastTriggeredFloor))) {
+        existing.lastTriggeredFloor = Math.max(existing.lastTriggeredFloor ?? -1, Math.floor(Number(raw.lastTriggeredFloor)));
       }
       const mergedFloors = new Set(Array.isArray(existing.evidenceFloors) ? existing.evidenceFloors : []);
       if (Array.isArray(raw.evidenceFloors)) {
@@ -628,7 +629,11 @@ export function getEligibleArchiveFloor(chatLength, { skipLatestFloor = true } =
 }
 
 export function truncateFromFloor(ledger, fromFloor, { mode = 'delete', resetLocked = false } = {}) {
-  const cutoff = Math.max(0, Math.floor(Number(fromFloor) || 0));
+  const numericFromFloor = Number(fromFloor);
+  if (!Number.isFinite(numericFromFloor) || numericFromFloor < 0) {
+    return { removedCount: 0, undoToken: undefined };
+  }
+  const cutoff = Math.floor(numericFromFloor);
   const isDelete = mode === 'delete';
   const dropLocked = isDelete || Boolean(resetLocked);
 
@@ -955,8 +960,11 @@ export function restoreLastDeleteUndo(ledger) {
 
 export function syncWaterlineWithChat(ledger, cleanedChatRows = [], { skipLatestFloor = true } = {}) {
   const rows = Array.isArray(cleanedChatRows) ? cleanedChatRows : [];
-  const maxRowFloor = rows.length > 0 ? Math.max(...rows.map(r => Number(r.floor))) : -1;
-  const chatLength = rows.length === 0 ? 0 : Math.max(rows.length, maxRowFloor + 1);
+  const validFloors = rows
+    .map(r => Math.floor(Number(r?.floor)))
+    .filter(f => Number.isFinite(f) && f >= 0);
+  const maxRowFloor = validFloors.length > 0 ? Math.max(...validFloors) : -1;
+  const chatLength = validFloors.length === 0 ? 0 : Math.max(validFloors.length, maxRowFloor + 1);
   const eligibleFloor = getEligibleArchiveFloor(chatLength, { skipLatestFloor });
 
   const indexedFloors = Object.keys(ledger.floorIndex || {}).map(Number).filter(Number.isFinite);
@@ -1480,7 +1488,13 @@ export function setEntityFieldLock(ledger, kind, id, field, value, { locked = tr
 }
 
 export function mergePeerAliases(ledger, sourcePeerId, targetPeerId) {
-  if (!sourcePeerId || !targetPeerId || sourcePeerId === targetPeerId) {
+  if (
+    !sourcePeerId ||
+    !targetPeerId ||
+    sourcePeerId === targetPeerId ||
+    UNSAFE_KEYS.has(sourcePeerId) ||
+    UNSAFE_KEYS.has(targetPeerId)
+  ) {
     return { merged: false, redirectedCount: 0 };
   }
   const source = ledger.peers?.[sourcePeerId];
@@ -1489,8 +1503,18 @@ export function mergePeerAliases(ledger, sourcePeerId, targetPeerId) {
   if (!source || !target || sourcePeerId === canonicalTargetId) {
     return { merged: false, redirectedCount: 0 };
   }
-  if (source.status === 'merged' && source.mergedInto === canonicalTargetId) {
+  // Guard against already-merged source or circular merge chains
+  if (source.status === 'merged') {
     return { merged: false, redirectedCount: 0 };
+  }
+  let cycleCheck = canonicalTargetId;
+  const seenCycle = new Set([sourcePeerId]);
+  while (ledger.peers?.[cycleCheck]?.status === 'merged' && ledger.peers[cycleCheck].mergedInto) {
+    if (seenCycle.has(cycleCheck)) {
+      return { merged: false, redirectedCount: 0 };
+    }
+    seenCycle.add(cycleCheck);
+    cycleCheck = ledger.peers[cycleCheck].mergedInto;
   }
 
   // Mark source merged and fold aliases/counts into target
@@ -1638,9 +1662,12 @@ export function upsertCustomTableSchema(ledger, schema) {
     throw new Error('Custom table schema requires a non-empty tableId');
   }
   const tableId = String(schema.tableId).trim();
+  if (UNSAFE_KEYS.has(tableId)) {
+    throw new Error(`Unsafe custom tableId rejected: ${tableId}`);
+  }
   const columns = Array.isArray(schema.columns)
     ? schema.columns
-      .filter(c => c && typeof c === 'object' && String(c.key || '').trim())
+      .filter(c => c && typeof c === 'object' && String(c.key || '').trim() && !UNSAFE_KEYS.has(String(c.key).trim()))
       .map(c => ({
         key: String(c.key).trim(),
         label: c.label || String(c.key).trim(),
@@ -1684,16 +1711,26 @@ export function deleteCustomTableSchema(ledger, tableId) {
 }
 
 export function upsertCustomTableRow(ledger, tableId, row, { sourceFloor = null, fromUser = false } = {}) {
+  if (!tableId || UNSAFE_KEYS.has(tableId)) return null;
   const table = ledger?.customTables?.[tableId];
-  if (!table || !row || typeof row !== 'object') return null;
+  if (!table || !row || typeof row !== 'object' || Array.isArray(row)) return null;
 
   const pk = table.schema.primaryKey;
   const pkVal = row[pk];
-  const existing = pkVal !== undefined ? table.rows.find(r => r[pk] === pkVal) : null;
+  const hasValidPk = pkVal !== undefined && pkVal !== null && String(pkVal).trim() !== '';
+  if (!fromUser && !hasValidPk) {
+    return null;
+  }
+  const existing = hasValidPk ? table.rows.find(r => r[pk] === pkVal) : null;
 
   if (!existing) {
+    const cleanRow = {};
+    for (const [k, v] of Object.entries(row)) {
+      if (UNSAFE_KEYS.has(k) || ROW_META_KEYS.has(k) || v === undefined) continue;
+      cleanRow[k] = deepClone(v);
+    }
     const newRow = {
-      ...deepClone(row),
+      ...cleanRow,
       sourceFloor: sourceFloor ?? null,
       lockedFields: Array.isArray(row.lockedFields) ? dedupeStrings(row.lockedFields) : [],
       fieldLockFloors: {},
@@ -1713,7 +1750,7 @@ export function upsertCustomTableRow(ledger, tableId, row, { sourceFloor = null,
   const floorNum = isFloorMutation ? Math.floor(Number(sourceFloor)) : null;
 
   for (const [key, val] of Object.entries(row)) {
-    if (ROW_META_KEYS.has(key) || val === undefined) continue;
+    if (UNSAFE_KEYS.has(key) || ROW_META_KEYS.has(key) || val === undefined) continue;
     if (!fromUser && isFieldLocked(existing, key)) continue;
     const prevVal = existing[key];
     const changed = JSON.stringify(prevVal) !== JSON.stringify(val);

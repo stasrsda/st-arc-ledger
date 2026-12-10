@@ -426,7 +426,7 @@ test('Task 10.6: enhancement slot error surfaces in getVisibleErrors() and abort
         return createJsonResponse({ error: { message: 'router gateway down' } }, 502);
       }
       return createJsonResponse({
-        choices: [{ message: { content: JSON.stringify({ briefing_items: [] }) } }],
+        choices: [{ message: { content: JSON.stringify({ briefing_items: [], observations: [] }) } }],
       });
     },
   });

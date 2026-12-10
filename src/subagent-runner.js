@@ -14,7 +14,7 @@
  */
 
 import { createReadTools } from './read-tools.js';
-import { callSecondaryLLM, parseRobustJson } from './llm-agents.js';
+import { callSecondaryLLM, parseRobustJson, assertNotTruncated, FOXFOLIO_ENVELOPE_RULE } from './llm-agents.js';
 import { normalizeTextForCompare } from './message-key.js';
 
 const DEFAULT_MAX_TURNS = 3;
@@ -286,7 +286,8 @@ export function buildSubagentSystemPrompt() {
 1. 只能输出合法 JSON，格式为 { "items": [ { "sourceObsIds": ["obs_..."], "sourceThreadIds": ["th_..."], "summary": "简明事实或伏笔(<=100字)", "quote": "可选原话", "quoteFloor": 1 } ] }。
 2. 每条 item 必须至少引用一个真实存在的 sourceObsIds 或 sourceThreadIds，严禁编造不存在的 ID。
 3. 严禁泄露仅由不在场角色知晓的幕后秘密。
-4. 最多返回 5 条最关键的记忆项。`;
+4. 最多返回 5 条最关键的记忆项。
+5. ${FOXFOLIO_ENVELOPE_RULE}`;
 }
 
 function buildToolTurnUserPrompt({ ledger, latestUserText, activeTurnPeers, toolHistory, turn, maxTurns }) {
@@ -629,11 +630,15 @@ export async function runMemorySubagent({
         }
 
         if (typeof choice?.content === 'string' && choice.content.trim()) {
+          assertNotTruncated(choice, 'retriever');
           try {
             const parsed = parseRobustJson(choice.content);
             rawItems = Array.isArray(parsed?.items) ? parsed.items : [];
             break;
-          } catch {
+          } catch (parseErr) {
+            if (String(parseErr?.message || '').startsWith('LLM_OUTPUT_TRUNCATED')) {
+              throw parseErr;
+            }
             if (turn >= effectiveMaxTurns - 1) {
               rawItems = [];
               break;
