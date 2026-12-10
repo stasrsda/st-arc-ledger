@@ -1972,12 +1972,20 @@ export function createArcLedgerController({
     if (slot === 'decision_router') cfg = settings.decisionRouterConfig;
     if (slot === 'embedding_recall') cfg = settings.embeddingRecallConfig;
     try {
-      return await fetchAvailableModels({
+      const models = await fetchAvailableModels({
         baseUrl: cfg?.baseUrl,
         apiKey: cfg?.apiKey,
         provider: cfg?.provider,
         fetchImpl,
       });
+      if (
+        slot === 'decision_router' &&
+        (cfg?.provider === 'gemini' || /generativelanguage\.googleapis\.com/i.test(String(cfg?.baseUrl || '')))
+      ) {
+        const merged = Array.isArray(models) ? models.filter(m => m !== 'gemini-decision-1') : [];
+        return ['gemini-decision-1', ...merged];
+      }
+      return models;
     } catch (err) {
       const msg = err?.message || String(err);
       if (/Failed to fetch|NetworkError|CORS|TypeError/i.test(msg)) {
