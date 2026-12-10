@@ -1982,10 +1982,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     let apiPanelOpen = !isApiConfigured(controller.getSettings().apiConfig);
     let promptPanelOpen = false;
     const collapsedTables = new Set();
+    let dossierPeerId = null;
     let activeCloseModal = () => backdrop.remove();
     const onModalKeyDown = e => {
       if (e.key === 'Escape' && document.body.contains(backdrop)) {
-        activeCloseModal();
+        if (dossierPeerId) {
+          dossierPeerId = null;
+          render();
+        } else {
+          activeCloseModal();
+        }
       }
     };
     let obsFloorFilter = '';
@@ -2605,14 +2611,88 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           if (pid === 'user') return userDisplayName;
           return ledger.peers?.[pid]?.name || pid;
         };
-        const renderPeerCard = p => `
-          <div style="border-top:1px solid rgba(148,163,184,0.15);padding-top:8px;margin-top:8px;">
+        const collectPeerDossier = pid => {
+          const isUser = pid === 'user';
+          const peerObj = isUser
+            ? { id: 'user', name: userDisplayName, aliases: [], tier: 'core', status: 'active', summary: '主角本人', currentMindset: '' }
+            : (ledger.peers?.[pid] || { id: pid, name: pid, aliases: [], tier: 'recurring', status: 'active' });
+          const pName = peerObj.name || pid;
+          const ROW_META = new Set(['sourceFloor', 'updatedFloor', 'lockedFields', 'fieldLockFloors', 'userLocked', 'updatedAt', '_fieldBackups']);
+
+          const memories = (Array.isArray(ledger.observations) ? ledger.observations : [])
+            .filter(o => o && o.fact && Array.isArray(o.knownBy) && o.knownBy.includes(pid))
+            .slice()
+            .sort((a, b) => (a.sourceFloor ?? 0) - (b.sourceFloor ?? 0));
+
+          const tableBlocks = [];
+          for (const tbl of Object.values(ledger.customTables || {})) {
+            const schema = tbl?.schema;
+            if (!schema || !Array.isArray(tbl.rows) || tbl.rows.length === 0) continue;
+            const pk = schema.primaryKey || schema.columns?.[0]?.key || 'id';
+            const cols = Array.isArray(schema.columns) ? schema.columns : [];
+            const colLabelMap = new Map(cols.map(c => [c.key, c.label || c.key]));
+            const matchedRows = tbl.rows.filter(r => {
+              if (!r || typeof r !== 'object') return false;
+              const pkVal = String(r[pk] ?? '').trim();
+              const nameVal = String(r.name ?? '').trim();
+              return pkVal === pid || (pName && (pkVal === pName || nameVal === pName));
+            });
+            for (const row of matchedRows) {
+              const fields = cols
+                .filter(c => c.key !== pk && c.key !== 'name' && !ROW_META.has(c.key))
+                .map(c => {
+                  const v = row[c.key];
+                  const str = Array.isArray(v) ? v.join('、') : (v !== undefined && v !== null ? String(v).trim() : '');
+                  return str ? { key: c.key, label: c.label || c.key, value: str } : null;
+                })
+                .filter(Boolean);
+              const backups = Array.isArray(row._fieldBackups)
+                ? [...row._fieldBackups]
+                    .filter(b => b && Number.isFinite(b.floor))
+                    .sort((a, b) => a.floor - b.floor)
+                    .map(b => ({
+                      floor: b.floor,
+                      label: colLabelMap.get(b.field) || b.field,
+                      prevValue: Array.isArray(b.prevValue) ? b.prevValue.join('、') : String(b.prevValue ?? '(空)'),
+                    }))
+                : [];
+              if (fields.length > 0 || backups.length > 0) {
+                tableBlocks.push({
+                  tableId: schema.tableId,
+                  tableName: schema.name || schema.tableId,
+                  fields,
+                  backups,
+                });
+              }
+            }
+          }
+
+          const allRels = Array.isArray(ledger.relations) ? ledger.relations : [];
+          const outRels = allRels.filter(r => r && r.fromId === pid);
+          const inRels = allRels.filter(r => r && r.toId === pid);
+
+          const peerThreads = (Array.isArray(ledger.threads) ? ledger.threads : [])
+            .filter(t => {
+              if (!t || !t.title) return false;
+              const kb = Array.isArray(t.knownBy) ? t.knownBy : [];
+              const inv = Array.isArray(t.involvedPeers) ? t.involvedPeers : [];
+              return kb.includes(pid) || inv.includes(pid);
+            });
+
+          return { peer: peerObj, memories, tableBlocks, outRels, inRels, peerThreads };
+        };
+
+        const renderPeerCard = p => {
+          const dSummary = collectPeerDossier(p.id);
+          return `
+          <div style="border-top:1px solid rgba(196,152,74,0.22);padding-top:8px;margin-top:8px;">
             <div class="arc-toolbar">
               <strong>${escapeHtml(p.name)}</strong>
               <span class="arc-tag muted">${escapeHtml(p.id)}</span>
               ${p.status === 'deceased' ? '<span class="arc-tag danger">已故</span>' : ''}
               ${p.status === 'dormant' ? '<span class="arc-tag muted">已休眠</span>' : ''}
               <span class="arc-tag">${escapeHtml((p.aliases || []).join(' / ') || '无别名')}</span>
+              <button class="arc-btn primary arc-open-dossier" data-peer-id="${escapeHtml(p.id)}">📜 弧光与体态档案（经历 ${dSummary.memories.length} · 表 ${dSummary.tableBlocks.length}）</button>
               <select class="arc-select arc-peer-tier" data-id="${escapeHtml(p.id)}">
                 ${activeTiers.map(t => `<option value="${t}" ${(p.tier || 'recurring') === t ? 'selected' : ''}>${TIER_ZH[t] || t}</option>`).join('')}
               </select>
@@ -2627,6 +2707,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             </div>
           </div>
         `;
+        };
 
         const viewSwitchBar = `
           <div class="arc-toolbar" style="margin-bottom:10px;">
@@ -2713,7 +2794,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             <div class="arc-card">
               <div class="arc-card-title">
                 <span>👤 当前聚焦：${escapeHtml(peerNameOf(graphSelectedPeerId))}</span>
-                <button class="arc-btn primary" id="arc-graph-add-rel">＋ 新增从 TA 出发的有向关系</button>
+                <div class="arc-action-group">
+                  <button class="arc-btn primary arc-open-dossier" data-peer-id="${escapeHtml(graphSelectedPeerId)}">📜 查看 TA 的弧光与体态档案</button>
+                  <button class="arc-btn" id="arc-graph-add-rel">＋ 新增从 TA 出发的有向关系</button>
+                </div>
               </div>
               ${focusPeer ? renderPeerCard(focusPeer) : `<div class="arc-muted" style="margin-bottom:8px;">当前聚焦为 ${escapeHtml(userDisplayName)}（user），点击图中任意人物节点可切换中心并查看/编辑其心智档案与双向态度。</div>`}
               <div class="arc-grid-2" style="margin-top:10px;">
@@ -2797,6 +2881,140 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               </table>
             </div>
           `;
+        }
+        if (dossierPeerId) {
+          const d = collectPeerDossier(dossierPeerId);
+          const p = d.peer;
+          const facNames = (Array.isArray(p.factionIds) ? p.factionIds : [])
+            .map(fid => (ledger.worldState?.factions || []).find(f => f.id === fid)?.name || fid)
+            .filter(Boolean);
+          const locName = p.currentLocationId
+            ? ((ledger.worldState?.locations || []).find(l => l.id === p.currentLocationId)?.name || p.currentLocationId)
+            : '';
+
+          const dossierHtml = `
+            <div class="arc-dossier-backdrop" id="arc-dossier-backdrop">
+              <div class="arc-dossier-window">
+                <div class="arc-dossier-header">
+                  <div class="arc-modal-title">
+                    <span>📜 角色弧光档案 · ${escapeHtml(p.name || dossierPeerId)}</span>
+                    <span class="arc-tag ok">经历 ${d.memories.length}</span>
+                    <span class="arc-tag">体态/表 ${d.tableBlocks.length}</span>
+                    <span class="arc-tag">关系 ${d.outRels.length + d.inRels.length}</span>
+                    <span class="arc-tag warn">伏笔 ${d.peerThreads.length}</span>
+                  </div>
+                  <div class="arc-header-actions">
+                    <button class="arc-btn primary" id="arc-dossier-add-mem" data-peer-id="${escapeHtml(dossierPeerId)}">＋ 记录专属回忆</button>
+                    <button class="arc-btn" id="arc-close-dossier">← 返回</button>
+                  </div>
+                </div>
+                <div class="arc-dossier-body">
+                  <div class="arc-card">
+                    <div class="arc-card-title">
+                      <span>👤 基本档案与当前心境</span>
+                      <span class="arc-tag muted">${escapeHtml(TIER_ZH[p.tier] || p.tier || '常驻')} · ${escapeHtml(p.id)}</span>
+                    </div>
+                    <div class="arc-dossier-kv"><strong>别称：</strong>${escapeHtml((p.aliases || []).join('、') || '无')}${facNames.length ? ` ｜ <strong>所属势力：</strong>${escapeHtml(facNames.join('、'))}` : ''}${locName ? ` ｜ <strong>当前位置：</strong>${escapeHtml(locName)}` : ''}</div>
+                    ${p.summary ? `<div class="arc-dossier-kv"><strong>角色概要：</strong>${escapeHtml(p.summary)}</div>` : ''}
+                    ${p.currentMindset ? `<div class="arc-dossier-kv"><strong>当前心境：</strong>${escapeHtml(p.currentMindset)}</div>` : ''}
+                  </div>
+
+                  <div class="arc-card">
+                    <div class="arc-card-title">
+                      <span>✨ 体态、外貌与自定义表汇总（含历史变更轨迹）</span>
+                      <span class="arc-muted">${d.tableBlocks.length} 项关联记录</span>
+                    </div>
+                    ${d.tableBlocks.length > 0 ? d.tableBlocks.map(tb => `
+                      <div style="margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid rgba(196,152,74,0.22);">
+                        <div style="font-weight:700;font-size:12.5px;color:var(--arc-jade-deep);margin-bottom:4px;">📋 ${escapeHtml(tb.tableName)}</div>
+                        ${tb.fields.map(f => `<div class="arc-dossier-kv"><strong>${escapeHtml(f.label)}：</strong>${escapeHtml(f.value)}</div>`).join('')}
+                        ${tb.backups.length > 0 ? `
+                          <div class="arc-dossier-history">
+                            <strong>🕰️ 历史变化记录（按楼层）：</strong>
+                            ${tb.backups.map(b => `<div>· #${b.floor}楼前 [${escapeHtml(b.label)}] 曾为：${escapeHtml(b.prevValue)}</div>`).join('')}
+                          </div>
+                        ` : ''}
+                      </div>
+                    `).join('') : '<div class="arc-muted">暂无该角色的体态/外貌或自定义表记录（可在 Tab 5 补齐初始行或随剧情自动记录）。</div>'}
+                  </div>
+
+                  <div class="arc-card">
+                    <div class="arc-card-title">
+                      <span>📜 专属个人记忆与经历时间线（仅含该角色亲历/知晓之事）</span>
+                      <span class="arc-muted">共 ${d.memories.length} 条</span>
+                    </div>
+                    ${d.memories.length > 0 ? `
+                      <div class="arc-timeline">
+                        ${d.memories.map(o => `
+                          <div class="arc-timeline-item">
+                            <div class="arc-toolbar" style="margin-bottom:4px;">
+                              <span class="arc-tag ok">#${o.sourceFloor ?? 0}楼</span>
+                              <span class="arc-tag muted">${escapeHtml(OBS_CAT_ZH[o.category] || o.category || '事件')}</span>
+                              ${o.frame && o.frame !== 'present' ? `<span class="arc-tag warn">${escapeHtml(FRAME_ZH[o.frame] || o.frame)}</span>` : ''}
+                              ${o.pinned ? '<span class="arc-tag ok">📌 置顶</span>' : ''}
+                              ${o.userLocked ? '<span class="arc-tag warn">🔒 P0锁</span>' : ''}
+                              <span class="arc-muted">知情：${escapeHtml((o.knownBy || []).map(displayPeerName).join('、'))}</span>
+                            </div>
+                            <div style="font-size:13px;line-height:1.55;white-space:pre-wrap;">${escapeHtml(o.fact || '')}</div>
+                            ${(o.verifiedQuotes || []).map(q => `
+                              <div class="arc-quote">
+                                ${q.verified !== false ? '<span class="arc-tag ok">✓ 原文核验</span>' : '<span class="arc-tag warn">? 未匹配原文</span>'}
+                                「${escapeHtml(q.text)}」
+                              </div>
+                            `).join('')}
+                          </div>
+                        `).join('')}
+                      </div>
+                    ` : '<div class="arc-muted">该角色暂无独立楼层经历记录（点击右上角「＋ 记录专属回忆」可手动补充，或随剧情归档自动积累）。</div>'}
+                  </div>
+
+                  <div class="arc-grid-2">
+                    <div class="arc-card" style="margin-bottom:0;">
+                      <div class="arc-card-title"><span>💞 关系脉络与态度演变 (${d.outRels.length + d.inRels.length})</span></div>
+                      ${[...d.outRels.map(r => ({ r, dir: 'out' })), ...d.inRels.map(r => ({ r, dir: 'in' }))].map(({ r, dir }) => {
+                        const title = dir === 'out'
+                          ? `${peerNameOf(r.fromId)} ➔ ${peerNameOf(r.toId)}`
+                          : `${peerNameOf(r.fromId)} ➔ ${peerNameOf(r.toId)}`;
+                        const knots = (r.openKnots || []).filter(k => (k?.status || 'open') === 'open');
+                        return `
+                          <div class="arc-rel-dir-card ${knots.length ? 'has-knot' : ''}">
+                            <div style="font-weight:700;font-size:12.5px;margin-bottom:3px;">${escapeHtml(title)} <span class="arc-tag">${escapeHtml(r.label || '关联')}</span></div>
+                            ${r.surfaceAttitude ? `<div class="arc-muted">表面态度：${escapeHtml(r.surfaceAttitude)}</div>` : ''}
+                            ${r.innerAttitude ? `<div class="arc-muted">内心态度：${escapeHtml(r.innerAttitude)}</div>` : ''}
+                            ${r.emotionalArc ? `<div class="arc-muted">情感弧光：${escapeHtml(r.emotionalArc)}</div>` : ''}
+                            ${Array.isArray(r.attitudeHistory) && r.attitudeHistory.length > 0 ? `
+                              <div class="arc-dossier-history">
+                                <strong>历史态度演变：</strong>
+                                ${r.attitudeHistory.map(h => `<div>· #${h.floor ?? 0}楼：表「${escapeHtml(h.surfaceAttitude || '-')}」/ 里「${escapeHtml(h.innerAttitude || '-')}」</div>`).join('')}
+                              </div>
+                            ` : ''}
+                            ${knots.length ? `<div class="arc-muted" style="color:#9e2a2b;margin-top:3px;">🔥 心结：${knots.map(k => escapeHtml(typeof k === 'string' ? k : k.desc || '')).join('；')}</div>` : ''}
+                          </div>
+                        `;
+                      }).join('') || '<div class="arc-muted">暂无关系记录</div>'}
+                    </div>
+
+                    <div class="arc-card" style="margin-bottom:0;">
+                      <div class="arc-card-title"><span>🧵 关联伏笔与未完之事 (${d.peerThreads.length})</span></div>
+                      ${d.peerThreads.map(t => {
+                        const st = normThreadStatus(t.status);
+                        return `
+                          <div class="arc-rel-dir-card">
+                            <div style="font-weight:600;font-size:12.5px;">
+                              <span class="arc-tag ${st === 'open' || st === 'armed' ? 'warn' : 'muted'}">${escapeHtml(THREAD_STATUS_ZH[st] || st)}</span>
+                              ${escapeHtml(t.title || t.id)}
+                            </div>
+                            ${t.detail ? `<div class="arc-muted" style="margin-top:3px;">${escapeHtml(t.detail)}</div>` : ''}
+                          </div>
+                        `;
+                      }).join('') || '<div class="arc-muted">暂无关联伏笔</div>'}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          `;
+          body.insertAdjacentHTML('beforeend', dossierHtml);
         }
       } else if (activeTab === 'threads') {
         const statuses = ['open', 'armed', 'dormant', 'resolved', 'dropped'];
@@ -3571,6 +3789,48 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       });
 
       // Tab 3 handlers
+      backdrop.querySelectorAll('.arc-open-dossier').forEach(btn => {
+        btn.addEventListener('click', e => {
+          e.stopPropagation();
+          const pid = btn.dataset.peerId;
+          if (pid) {
+            dossierPeerId = pid;
+            render();
+          }
+        });
+      });
+      backdrop.querySelector('#arc-close-dossier')?.addEventListener('click', () => {
+        dossierPeerId = null;
+        render();
+      });
+      backdrop.querySelector('#arc-dossier-backdrop')?.addEventListener('click', e => {
+        if (e.target === e.currentTarget) {
+          dossierPeerId = null;
+          render();
+        }
+      });
+      backdrop.querySelector('#arc-dossier-add-mem')?.addEventListener('click', async e => {
+        const pid = e.currentTarget?.dataset?.peerId;
+        const cur = controller.getActiveLedger();
+        if (!cur || !pid) return;
+        const text = prompt(`为「${displayPeerName(pid)}」记录一条专属回忆/经历：`);
+        if (!text || !text.trim()) return;
+        const kb = pid === 'user' ? ['user'] : ['user', pid];
+        cur.observations.push({
+          id: generateShortUid('obs_arc'),
+          sourceFloor: Math.max(0, cur.lastArchivedFloor ?? 0),
+          category: 'event',
+          frame: 'present',
+          fact: text.trim(),
+          knownBy: kb,
+          pinned: true,
+          userLocked: true,
+          verifiedQuotes: [],
+        });
+        cur.staticPrefixSnapshot = null;
+        await controller.saveActiveLedger({ immediate: true });
+        render();
+      });
       backdrop.querySelector('#arc-peers-mode-graph')?.addEventListener('click', () => {
         peersViewMode = 'graph';
         render();
