@@ -130,6 +130,15 @@ function createDefaultSettingsV2() {
       profileId: '',
       timeoutMs: 600000,
     },
+    epochApiConfig: {
+      useSameAsReflector: true,
+      channel: 'direct',
+      baseUrl: '',
+      apiKey: '',
+      model: 'gpt-4o-mini',
+      profileId: '',
+      timeoutMs: 600000,
+    },
     decisionRouterConfig: {
       ...DEFAULT_DECISION_ROUTER_CONFIG,
     },
@@ -356,6 +365,14 @@ export function createArcLedgerController({
       base = settings.observerApiConfig;
     } else if (kind === 'reflect') {
       if (settings.reflectorApiConfig && settings.reflectorApiConfig.useSameAsObserver === false) {
+        base = settings.reflectorApiConfig;
+      } else if (settings.observerApiConfig && !settings.observerApiConfig.useSameAsMain) {
+        base = settings.observerApiConfig;
+      }
+    } else if (kind === 'epoch') {
+      if (settings.epochApiConfig && settings.epochApiConfig.useSameAsReflector === false) {
+        base = settings.epochApiConfig;
+      } else if (settings.reflectorApiConfig && settings.reflectorApiConfig.useSameAsObserver === false) {
         base = settings.reflectorApiConfig;
       } else if (settings.observerApiConfig && !settings.observerApiConfig.useSameAsMain) {
         base = settings.observerApiConfig;
@@ -924,6 +941,7 @@ export function createArcLedgerController({
             ledger,
             currentFloor: ledger.lastArchivedFloor,
             apiConfig: reflectApiCfg,
+            epochApiConfig: getEffectiveApiConfig('epoch'),
             decisionRouter,
             staticBudgetTokens: getStaticCompileOptions(ledger).budgetTokens,
             expectedSessionToken,
@@ -1410,6 +1428,7 @@ export function createArcLedgerController({
             ledger: ledgerRef,
             currentFloor: ledgerRef.lastArchivedFloor,
             apiConfig: reflectApiCfg,
+            epochApiConfig: getEffectiveApiConfig('epoch'),
             decisionRouter,
             staticBudgetTokens: getStaticCompileOptions(ledgerRef).budgetTokens,
             expectedSessionToken,
@@ -1698,6 +1717,7 @@ export function createArcLedgerController({
       ledger: activeLedger,
       currentFloor: Math.max(0, activeLedger.lastArchivedFloor ?? 0),
       apiConfig: reflectApiCfg,
+      epochApiConfig: getEffectiveApiConfig('epoch'),
       decisionRouter,
       staticBudgetTokens: getStaticCompileOptions(activeLedger).budgetTokens,
       expectedSessionToken,
@@ -1724,7 +1744,7 @@ export function createArcLedgerController({
       const { embeddingRecall } = buildEnhancementSlots();
       return embeddingRecall.testConnection();
     }
-    const kind = slot === 'reflector' ? 'reflect' : (slot === 'observer' ? 'write' : 'read');
+    const kind = slot === 'epoch' ? 'epoch' : (slot === 'reflector' ? 'reflect' : (slot === 'observer' ? 'write' : 'read'));
     const cfg = getEffectiveApiConfig(kind);
     const t0 = Date.now();
     try {
@@ -1745,6 +1765,7 @@ export function createArcLedgerController({
     let cfg = settings.apiConfig;
     if (slot === 'observer' && !settings.observerApiConfig?.useSameAsMain) cfg = settings.observerApiConfig;
     if (slot === 'reflector' && settings.reflectorApiConfig?.useSameAsObserver === false) cfg = settings.reflectorApiConfig;
+    if (slot === 'epoch' && settings.epochApiConfig?.useSameAsReflector === false) cfg = settings.epochApiConfig;
     if (slot === 'decision_router') cfg = settings.decisionRouterConfig;
     if (slot === 'embedding_recall') cfg = settings.embeddingRecallConfig;
     try {
@@ -2005,6 +2026,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     let fetchedMainModels = [];
     let fetchedObsModels = [];
     let fetchedReflModels = [];
+    let fetchedEpochModels = [];
     let fetchedDrModels = [];
     let fetchedEmbModels = [];
     let promptStatusMsg = '';
@@ -2029,6 +2051,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     let mainApiStatusMsg = '';
     let obsStatusMsg = '';
     let reflStatusMsg = '';
+    let epochStatusMsg = '';
     let drStatusMsg = '';
     let embStatusMsg = '';
     let peersViewMode = 'graph'; // 'graph' | 'list'
@@ -2231,7 +2254,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         const reflModelLabel = settings.reflectorApiConfig?.useSameAsObserver !== false
           ? '同写档'
           : (settings.reflectorApiConfig?.model || '未填');
-        const apiSummaryText = `查档: ${readModelLabel} · 写档: ${writeModelLabel} · 反思: ${reflModelLabel}${settings.decisionRouterConfig.enabled ? ' · 决策槽开' : ''}${settings.embeddingRecallConfig.enabled ? ' · 向量槽开' : ''}`;
+        const epochModelLabel = settings.epochApiConfig?.useSameAsReflector !== false
+          ? '同反思'
+          : (settings.epochApiConfig?.model || '未填');
+        const apiSummaryText = `查档: ${readModelLabel} · 写档: ${writeModelLabel} · 反思: ${reflModelLabel} · 压缩: ${epochModelLabel}${settings.decisionRouterConfig.enabled ? ' · 决策槽开' : ''}${settings.embeddingRecallConfig.enabled ? ' · 向量槽开' : ''}`;
 
         body.innerHTML = `
           <div class="arc-card">
@@ -2398,13 +2424,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                   </div>
                 ` : ''}
                 <div class="arc-toolbar" style="margin-top:8px;padding-top:8px;border-top:1px dashed rgba(196,152,74,0.3);">
-                  <label><input type="checkbox" id="arc-refl-same" ${settings.reflectorApiConfig?.useSameAsObserver !== false ? 'checked' : ''}/> 周期反思 / 压缩 Reflector 复用写档模型（取消可单独分流给廉价/不限次模型）</label>
+                  <label><input type="checkbox" id="arc-refl-same" ${settings.reflectorApiConfig?.useSameAsObserver !== false ? 'checked' : ''}/> 周期反思 Reflector 复用写档模型（取消可单独自定义反思模型）</label>
                 </div>
                 ${settings.reflectorApiConfig?.useSameAsObserver === false ? `
                   <div class="arc-grid-3" style="margin-top:6px;">
-                    <input class="arc-input" id="arc-refl-url" placeholder="Reflector Base URL (如硅基流动/中转)" value="${escapeHtml(settings.reflectorApiConfig?.baseUrl || '')}"/>
+                    <input class="arc-input" id="arc-refl-url" placeholder="Reflector Base URL" value="${escapeHtml(settings.reflectorApiConfig?.baseUrl || '')}"/>
                     <input class="arc-input" type="password" id="arc-refl-key" placeholder="Reflector API Key" value="${escapeHtml(settings.reflectorApiConfig?.apiKey || '')}"/>
-                    <input class="arc-input" id="arc-refl-model" list="arc-refl-model-datalist" placeholder="Reflector 廉价模型名" value="${escapeHtml(settings.reflectorApiConfig?.model || '')}"/>
+                    <input class="arc-input" id="arc-refl-model" list="arc-refl-model-datalist" placeholder="Reflector 模型名" value="${escapeHtml(settings.reflectorApiConfig?.model || '')}"/>
                     <datalist id="arc-refl-model-datalist">
                       ${fetchedReflModels.map(m => `<option value="${escapeHtml(m)}"></option>`).join('')}
                     </datalist>
@@ -2420,6 +2446,31 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
                       </select>
                     ` : ''}
                     <span id="arc-refl-api-msg" class="arc-muted">${escapeHtml(reflStatusMsg)}</span>
+                  </div>
+                ` : ''}
+                <div class="arc-toolbar" style="margin-top:8px;padding-top:8px;border-top:1px dashed rgba(196,152,74,0.3);">
+                  <label><input type="checkbox" id="arc-epoch-same" ${settings.epochApiConfig?.useSameAsReflector !== false ? 'checked' : ''}/> 宏观压缩 Epoch Compactor 复用反思模型（取消可单独指定高质量大模型）</label>
+                </div>
+                ${settings.epochApiConfig?.useSameAsReflector === false ? `
+                  <div class="arc-grid-3" style="margin-top:6px;">
+                    <input class="arc-input" id="arc-epoch-url" placeholder="压缩模型 Base URL" value="${escapeHtml(settings.epochApiConfig?.baseUrl || '')}"/>
+                    <input class="arc-input" type="password" id="arc-epoch-key" placeholder="压缩模型 API Key" value="${escapeHtml(settings.epochApiConfig?.apiKey || '')}"/>
+                    <input class="arc-input" id="arc-epoch-model" list="arc-epoch-model-datalist" placeholder="压缩模型名（推荐高质量大模型）" value="${escapeHtml(settings.epochApiConfig?.model || '')}"/>
+                    <datalist id="arc-epoch-model-datalist">
+                      ${fetchedEpochModels.map(m => `<option value="${escapeHtml(m)}"></option>`).join('')}
+                    </datalist>
+                  </div>
+                  <div class="arc-toolbar" style="margin-top:6px;">
+                    <button class="arc-btn" id="arc-save-epoch-key">💾 保存压缩模型</button>
+                    <button class="arc-btn" id="arc-fetch-epoch-models">📥 拉取压缩 /models</button>
+                    <button class="arc-btn" id="arc-test-epoch-api">🧪 测试压缩模型</button>
+                    ${fetchedEpochModels.length > 0 ? `
+                      <select class="arc-select" id="arc-fetched-epoch-pick">
+                        <option value="">-- 选择压缩模型 (${fetchedEpochModels.length}) --</option>
+                        ${fetchedEpochModels.map(m => `<option value="${escapeHtml(m)}" ${settings.epochApiConfig?.model === m ? 'selected' : ''}>${escapeHtml(m)}</option>`).join('')}
+                      </select>
+                    ` : ''}
+                    <span id="arc-epoch-api-msg" class="arc-muted">${escapeHtml(epochStatusMsg)}</span>
                   </div>
                 ` : ''}
               </div>
@@ -3342,6 +3393,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         const modelOrProfile = backdrop.querySelector('#arc-api-model')?.value?.trim() || '';
         const useSame = Boolean(backdrop.querySelector('#arc-obs-same')?.checked);
         const reflUseSame = backdrop.querySelector('#arc-refl-same') ? Boolean(backdrop.querySelector('#arc-refl-same').checked) : true;
+        const epochUseSame = backdrop.querySelector('#arc-epoch-same') ? Boolean(backdrop.querySelector('#arc-epoch-same').checked) : true;
         const timeoutSec = Math.max(10, Math.min(3600, Math.floor(Number(backdrop.querySelector('#arc-cfg-timeout-sec')?.value) || 600)));
         const timeoutMs = timeoutSec * 1000;
         controller.updateSettings({
@@ -3385,6 +3437,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               baseUrl: backdrop.querySelector('#arc-refl-url')?.value?.trim() || '',
               apiKey: backdrop.querySelector('#arc-refl-key')?.value?.trim() || '',
               model: backdrop.querySelector('#arc-refl-model')?.value?.trim() || '',
+            } : {}),
+          },
+          epochApiConfig: {
+            useSameAsReflector: epochUseSame,
+            timeoutMs,
+            ...(!epochUseSame ? {
+              baseUrl: backdrop.querySelector('#arc-epoch-url')?.value?.trim() || '',
+              apiKey: backdrop.querySelector('#arc-epoch-key')?.value?.trim() || '',
+              model: backdrop.querySelector('#arc-epoch-model')?.value?.trim() || '',
             } : {}),
           },
           decisionRouterConfig: {
@@ -3509,6 +3570,44 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       });
       backdrop.querySelector('#arc-refl-same')?.addEventListener('change', () => {
         saveOverviewForm();
+        render();
+      });
+      backdrop.querySelector('#arc-epoch-same')?.addEventListener('change', () => {
+        saveOverviewForm();
+        render();
+      });
+      backdrop.querySelector('#arc-save-epoch-key')?.addEventListener('click', () => {
+        saveOverviewForm();
+        epochStatusMsg = '✅ 宏观压缩模型已保存';
+        render();
+      });
+      backdrop.querySelector('#arc-fetch-epoch-models')?.addEventListener('click', async () => {
+        saveOverviewForm();
+        epochStatusMsg = '⏳ 正在拉取压缩 /models...';
+        render();
+        try {
+          const models = await controller.fetchSlotModels('epoch');
+          fetchedEpochModels = Array.isArray(models) ? models : [];
+          epochStatusMsg = fetchedEpochModels.length > 0 ? `✅ 拉取成功 (${fetchedEpochModels.length} 个模型)` : '⚠️ 返回模型列表为空';
+        } catch (err) {
+          epochStatusMsg = `❌ 拉取失败: ${err.message}`;
+        }
+        render();
+      });
+      backdrop.querySelector('#arc-fetched-epoch-pick')?.addEventListener('change', e => {
+        if (!e.target.value) return;
+        const inp = backdrop.querySelector('#arc-epoch-model');
+        if (inp) inp.value = e.target.value;
+        saveOverviewForm();
+        epochStatusMsg = `✅ 已选压缩模型: ${e.target.value}`;
+        render();
+      });
+      backdrop.querySelector('#arc-test-epoch-api')?.addEventListener('click', async () => {
+        saveOverviewForm();
+        epochStatusMsg = '⏳ 正在测试压缩模型...';
+        render();
+        const res = await controller.testSlotConnection('epoch');
+        epochStatusMsg = res.ok ? `✅ 压缩模型正常 (${res.latencyMs}ms)` : `❌ 失败: ${res.error}`;
         render();
       });
       backdrop.querySelector('#arc-save-refl-key')?.addEventListener('click', () => {

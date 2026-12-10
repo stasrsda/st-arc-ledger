@@ -860,6 +860,7 @@ export async function runDialecticReflector({
   ledger,
   currentFloor,
   apiConfig,
+  epochApiConfig = null,
   decisionRouter,
   staticBudgetTokens = DEFAULT_STATIC_BUDGET_TOKENS,
   expectedSessionToken,
@@ -996,7 +997,7 @@ export async function runDialecticReflector({
   const compactionOutcome = await runEpochCompactionIfNeeded({
     ledger,
     currentFloor,
-    apiConfig,
+    apiConfig: epochApiConfig || apiConfig,
     staticBudgetTokens,
     expectedSessionToken,
     customEpochPrompt,
