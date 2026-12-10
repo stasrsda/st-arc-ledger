@@ -1948,7 +1948,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       isDragging ? 'dragging' : '',
       isHidden ? 'arc-hidden' : '',
     ].filter(Boolean).join(' ');
-    const fullLabel = `弧光账本 0.1测试版 · ${status.label || '就绪'}`;
+    const fullLabel = `狐影笺 0.1测试版 · ${status.label || '就绪'}`;
     el.title = `${fullLabel}（单击打开工作台，拖动可移动位置）`;
     const textSpan = el.querySelector('.arc-badge-text');
     if (textSpan) {
@@ -2182,8 +2182,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         <div class="arc-modal-window">
           <div class="arc-modal-header">
             <div class="arc-modal-title">
-              <img class="arc-header-emblem" src="${escapeHtml(emblemUrl)}" alt="弧光账本"/>
-              <span>弧光账本 · ArcLedger 0.1测试版</span>
+              <img class="arc-header-emblem" src="${escapeHtml(emblemUrl)}" alt="狐影笺"/>
+              <span>狐影笺 · FoxFolio 0.1测试版</span>
               <span class="arc-tag ok">水位 #${ledger.lastArchivedFloor}</span>
               <span class="arc-tag">观察 ${ledger.observations.length}</span>
               <span class="arc-tag">人物 ${peersArr.length}</span>
@@ -2234,7 +2234,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               <span class="arc-muted">${settings.autoArchiveEnabled !== false ? `自动填表开启 · 每 ${Math.max(1, Number(settings.archiveEveryNFloors) || 1)} 楼一填 · ${settings.skipLatestFloor !== false ? '跳过最新楼' : '包含最新楼'}` : '自动填表已关闭（仅手动补档）'}</span>
             </div>
             <div class="arc-switch-grid">
-              <label class="arc-switch-pill"><input type="checkbox" id="arc-cfg-enabled" ${settings.enabled ? 'checked' : ''}/> 启用 ArcLedger v2 总开关</label>
+              <label class="arc-switch-pill"><input type="checkbox" id="arc-cfg-enabled" ${settings.enabled ? 'checked' : ''}/> 启用 狐影笺 · FoxFolio 总开关</label>
               <label class="arc-switch-pill"><input type="checkbox" id="arc-cfg-auto-archive" ${settings.autoArchiveEnabled !== false ? 'checked' : ''}/> 对话时后台自动归档填表</label>
               <label class="arc-switch-pill"><input type="checkbox" id="arc-cfg-skip-latest" ${settings.skipLatestFloor !== false ? 'checked' : ''}/> 跳过最新楼（方便刷 Swipe）</label>
               <label class="arc-switch-pill"><input type="checkbox" id="arc-cfg-auto-refresh-static" ${settings.autoRefreshStaticPrefix !== false ? 'checked' : ''}/> 改动后自动刷新静态快照</label>
@@ -4147,8 +4147,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     const badge = document.createElement('div');
     badge.id = 'arc-ledger-topbar-badge';
-    badge.title = '弧光账本 0.1测试版 · 就绪（单击打开工作台，拖动可移动位置）';
-    badge.innerHTML = `<span class="arc-orb-label">弧</span><span class="arc-dot"></span><span class="arc-badge-text">弧光账本 0.1测试版 · 就绪</span>`;
+    badge.title = '狐影笺 0.1测试版 · 就绪（单击打开工作台，拖动可移动位置）';
+    badge.innerHTML = `<span class="arc-orb-label">狐</span><span class="arc-dot"></span><span class="arc-badge-text">狐影笺 0.1测试版 · 就绪</span>`;
 
     const clampPos = (left, top) => {
       const maxL = Math.max(MARGIN, window.innerWidth - ORB_SIZE - MARGIN);
@@ -4289,8 +4289,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     item.id = 'arc-ledger-wand-item';
     item.className = 'list-group-item flex-container flexGap5 interactable';
     item.tabIndex = 0;
-    item.title = '打开弧光账本 · ArcLedger 0.1测试版工作台';
-    item.innerHTML = `<i class="fa-solid fa-book-open"></i><span>弧光账本 · ArcLedger</span>`;
+    item.title = '打开狐影笺 · FoxFolio 0.1测试版工作台';
+    item.innerHTML = `<i class="fa-solid fa-book-open"></i><span>狐影笺 · FoxFolio</span>`;
     item.addEventListener('click', () => {
       menu.style.display = 'none';
       void openWorkbenchModal();
@@ -4318,7 +4318,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     wrapper.innerHTML = `
       <div class="inline-drawer">
         <div class="inline-drawer-toggle inline-drawer-header">
-          <b>📖 弧光账本 · ArcLedger 0.1测试版</b>
+          <b>📖 狐影笺 · FoxFolio 0.1测试版</b>
           <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
         </div>
         <div class="inline-drawer-content" style="padding:8px 4px;">
@@ -4326,7 +4326,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;">
             <button type="button" class="menu_button menu_button_icon" id="arc-ext-open-btn">
               <i class="fa-solid fa-book-open"></i>
-              <span>打开弧光账本工作台</span>
+              <span>打开狐影笺工作台</span>
             </button>
           </div>
           <label class="checkbox_label" style="margin-bottom:4px;">
