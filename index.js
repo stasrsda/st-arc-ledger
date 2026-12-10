@@ -303,15 +303,99 @@ export function createArcLedgerController({
     }
   }
 
+  const SLOT_LABEL_ZH = {
+    observer: '写档观察员 (Observer)',
+    reflector: '周期反思 (Reflector)',
+    epoch_compactor: '宏观压缩 (Epoch Compactor)',
+    subagent: '查档子代理 (Subagent)',
+    schema_bootstrap: 'AI 读卡建表向导',
+    table_seed: '自定义表初始行补齐',
+    relation_infer: '人物关系连线推演',
+    decision_router: '快速决策路由槽',
+    embedding_recall: '向量语义召回槽',
+  };
+
+  function classifyModelError(message, httpStatus) {
+    const msg = String(message || '');
+    const code = Number(httpStatus) || Number(msg.match(/\bHTTP\s+(\d{3})\b/i)?.[1]) || null;
+    if (code === 429 || /quota|rate.?limit|insufficient|balance|exhausted|exceeded|too many requests|额度|余额|限流|次数用尽/i.test(msg)) {
+      return { code: code || 429, label: '额度用尽 / 触发限流' };
+    }
+    if (code === 401 || code === 403 || /unauthorized|invalid.?api.?key|forbidden|authentication|密钥无效/i.test(msg)) {
+      return { code: code || 401, label: 'API 密钥无效或无权限' };
+    }
+    if (/json|parse|unexpected token|syntaxerror|格式|max_tokens|截断|unterminated/i.test(msg)) {
+      return { code, label: '回复格式异常 / JSON 解析失败' };
+    }
+    if (code === 504 || code === 524 || /timeout|timed.?out|LLM_TIMEOUT/i.test(msg)) {
+      return { code: code || 504, label: '请求超时 / 网关断开' };
+    }
+    if (/safety|refusal|content_filter|empty_output|安全拦截/i.test(msg)) {
+      return { code, label: '触发模型安全拦截或空回复' };
+    }
+    return { code, label: '模型调用异常' };
+  }
+
+  let lastPopupErrorSig = '';
+  let lastPopupErrorAt = 0;
+
+  function showNativeErrorPopup(entry) {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    if (/ABORTED_BY_USER|RACE_GUARD_ABORTED|AbortError/i.test(entry.message)) return;
+
+    const sig = `${entry.slot}::${entry.message.slice(0, 120)}`;
+    const now = Date.now();
+    if (sig === lastPopupErrorSig && now - lastPopupErrorAt < 4000) return;
+    lastPopupErrorSig = sig;
+    lastPopupErrorAt = now;
+
+    const slotName = SLOT_LABEL_ZH[entry.slot] || entry.slot;
+    const classified = classifyModelError(entry.message, entry.httpStatus);
+    const httpBadge = classified.code ? ` (HTTP ${classified.code})` : '';
+    const titleLine = `🦊 狐影笺 · ${slotName} — ${classified.label}${httpBadge}`;
+
+    try {
+      if (globalThis.toastr && typeof globalThis.toastr.error === 'function') {
+        globalThis.toastr.error(entry.message.slice(0, 220), titleLine, { timeOut: 8000 });
+      }
+    } catch {
+      // non-fatal
+    }
+
+    try {
+      const ctx = getContext();
+      const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      const popupHtml = `
+        <div style="text-align:left;line-height:1.6;">
+          <h3 style="margin:0 0 8px 0;">${esc(titleLine)}</h3>
+          <div style="margin-bottom:8px;padding:8px 10px;border-radius:6px;background:rgba(185,28,28,0.12);border:1px solid rgba(239,68,68,0.35);word-break:break-word;font-family:monospace;font-size:12.5px;">
+            ${esc(entry.message)}
+          </div>
+          ${entry.rawSnippet ? `<div style="font-size:12px;opacity:0.8;word-break:break-word;">响应片段：${esc(entry.rawSnippet.slice(0, 200))}</div>` : ''}
+          <div style="font-size:12px;opacity:0.75;margin-top:6px;">可在狐影笺工作台「1. 控制台与配置」检查模型槽配置，或在「6. 轨迹与注入预览」复制完整错误日志。</div>
+        </div>
+      `;
+      if (typeof ctx?.callGenericPopup === 'function') {
+        void ctx.callGenericPopup(popupHtml, ctx.POPUP_TYPE?.TEXT ?? 1, '', { okButton: '知道了' });
+      } else if (typeof ctx?.Popup?.show?.text === 'function') {
+        void ctx.Popup.show.text(titleLine, entry.message);
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
   function recordVisibleError(diag) {
     if (!diag || typeof diag !== 'object') return;
+    const rawMsg = String(diag.message || 'Unknown slot error');
+    const classified = classifyModelError(rawMsg, diag.httpStatus ?? diag.status ?? null);
     const entry = {
       id: generateShortUid('err'),
       timestamp: diag.timestamp || new Date().toISOString(),
       slot: diag.slot || 'unknown',
-      httpStatus: diag.httpStatus ?? diag.status ?? null,
-      category: diag.category || 'error',
-      message: diag.message || 'Unknown slot error',
+      httpStatus: classified.code,
+      category: diag.category || classified.label,
+      message: rawMsg,
       rawSnippet: diag.rawSnippet || '',
     };
     visibleErrors.push(entry);
@@ -320,6 +404,7 @@ export function createArcLedgerController({
     }
     runtimeStatus.lastErrorSummary = `[${entry.slot}] ${entry.httpStatus ? `HTTP ${entry.httpStatus} ` : ''}${entry.message}`;
     emitStatusChange();
+    showNativeErrorPopup(entry);
   }
 
   function getSettings() {
@@ -917,6 +1002,13 @@ export function createArcLedgerController({
           signal: ctrl.signal,
         });
 
+        if (Array.isArray(res?.errors) && res.errors.length > 0) {
+          recordVisibleError({
+            slot: 'observer',
+            message: `第 ${res.errors[0].floor} 楼填表失败：${res.errors[0].message}`,
+          });
+        }
+
         const liveCtx = getContext();
         if (
           ctrl.signal.aborted ||
@@ -975,6 +1067,10 @@ export function createArcLedgerController({
         if (err?.name !== 'AbortError' && err?.message !== 'ABORTED_BY_USER') {
           recordTrace({
             kind: 'observer_error',
+            message: err?.message || String(err),
+          });
+          recordVisibleError({
+            slot: 'observer',
             message: err?.message || String(err),
           });
         }
@@ -1310,6 +1406,12 @@ export function createArcLedgerController({
           kind: 'subagent_error',
           message: err?.message || String(err),
         });
+        if (err?.name !== 'AbortError' && err?.message !== 'ABORTED_BY_USER') {
+          recordVisibleError({
+            slot: 'subagent',
+            message: err?.message || String(err),
+          });
+        }
       }
     }
 
@@ -1413,6 +1515,12 @@ export function createArcLedgerController({
         aggregated.processedFloors.push(...res.processedFloors);
         aggregated.skippedBySafety.push(...res.skippedBySafety);
         aggregated.errors.push(...res.errors);
+        if (Array.isArray(res?.errors) && res.errors.length > 0) {
+          recordVisibleError({
+            slot: 'observer',
+            message: `第 ${res.errors[0].floor} 楼补档失败：${res.errors[0].message}`,
+          });
+        }
         backfillProgress.processed += slice.length;
         runtimeStatus.backfillProgress = { ...backfillProgress };
 
@@ -1594,18 +1702,26 @@ export function createArcLedgerController({
     const mvuResult =
       (activeLedger && ctx ? await refreshMvuMirror(ctx, activeLedger) : null) ||
       (ctx ? await detectMVUEnvironment({ chat: ctx.chat, chatMetadata: ctx.chatMetadata, worldInfoEntries }) : null);
-    const proposal = await proposeCardSchemas({
-      characterCard: charObj,
-      worldInfoEntries,
-      mvuResult,
-      existingPeers: activeLedger?.peers || null,
-      existingTables: Object.values(activeLedger?.customTables || {}).map(t => t?.schema).filter(Boolean),
-      userRequest,
-      maxWorldbookChars: 300000,
-      customSystemPrompt: getSettings().customPrompts?.schemaBootstrap || '',
-      apiConfig: getEffectiveApiConfig('write'),
-    });
-    return proposal;
+    try {
+      const proposal = await proposeCardSchemas({
+        characterCard: charObj,
+        worldInfoEntries,
+        mvuResult,
+        existingPeers: activeLedger?.peers || null,
+        existingTables: Object.values(activeLedger?.customTables || {}).map(t => t?.schema).filter(Boolean),
+        userRequest,
+        maxWorldbookChars: 300000,
+        customSystemPrompt: getSettings().customPrompts?.schemaBootstrap || '',
+        apiConfig: getEffectiveApiConfig('write'),
+      });
+      return proposal;
+    } catch (err) {
+      recordVisibleError({
+        slot: 'schema_bootstrap',
+        message: err?.message || String(err),
+      });
+      throw err;
+    }
   }
 
   async function inferMissingRelations() {
@@ -1613,20 +1729,28 @@ export function createArcLedgerController({
     if (!activeLedger) return { added: 0 };
     const charObj = ctx?.characters?.[ctx?.characterId] || { name: ctx?.name2 || '角色', description: '' };
     const worldInfoEntries = await collectBoundWorldbookEntries(ctx);
-    const { relations } = await inferPeerRelations({
-      ledger: activeLedger,
-      characterCard: charObj,
-      worldInfoEntries,
-      customSystemPrompt: getSettings().customPrompts?.relationInfer || '',
-      apiConfig: getEffectiveApiConfig('write'),
-    });
-    const before = (activeLedger.relations || []).length;
-    applySchemaProposal(activeLedger, { tables: [], initialSeeds: { relations } }, { mode: 'append' });
-    const aliasesAdded = syncWorldbookAliasesToPeers(activeLedger, worldInfoEntries);
-    const after = (activeLedger.relations || []).length;
-    await persistLedger(activeLedger, { immediate: true });
-    emitStatusChange();
-    return { added: Math.max(0, after - before), total: after, aliasesAdded };
+    try {
+      const { relations } = await inferPeerRelations({
+        ledger: activeLedger,
+        characterCard: charObj,
+        worldInfoEntries,
+        customSystemPrompt: getSettings().customPrompts?.relationInfer || '',
+        apiConfig: getEffectiveApiConfig('write'),
+      });
+      const before = (activeLedger.relations || []).length;
+      applySchemaProposal(activeLedger, { tables: [], initialSeeds: { relations } }, { mode: 'append' });
+      const aliasesAdded = syncWorldbookAliasesToPeers(activeLedger, worldInfoEntries);
+      const after = (activeLedger.relations || []).length;
+      await persistLedger(activeLedger, { immediate: true });
+      emitStatusChange();
+      return { added: Math.max(0, after - before), total: after, aliasesAdded };
+    } catch (err) {
+      recordVisibleError({
+        slot: 'relation_infer',
+        message: err?.message || String(err),
+      });
+      throw err;
+    }
   }
 
   async function seedTableInitialRows(tableId) {
@@ -1713,25 +1837,33 @@ export function createArcLedgerController({
     if (!isApiConfigured(reflectApiCfg)) return { ran: false, error: '未配置反思模型 API' };
     const { decisionRouter } = buildEnhancementSlots();
     const expectedSessionToken = activeLedger.sessionToken;
-    const res = await runDialecticReflector({
-      ledger: activeLedger,
-      currentFloor: Math.max(0, activeLedger.lastArchivedFloor ?? 0),
-      apiConfig: reflectApiCfg,
-      epochApiConfig: getEffectiveApiConfig('epoch'),
-      decisionRouter,
-      staticBudgetTokens: getStaticCompileOptions(activeLedger).budgetTokens,
-      expectedSessionToken,
-      onlyTouchedPeers,
-      customSystemPrompt: getSettings().customPrompts?.reflector || '',
-      customEpochPrompt: getSettings().customPrompts?.epochCompactor || '',
-    });
-    if (res?.ran && activeLedger.sessionToken === expectedSessionToken) {
-      activeLedger.lastReflectorFloor = activeLedger.lastArchivedFloor;
-      activeLedger.staticPrefixSnapshot = null;
-      await persistLedger(activeLedger, { immediate: true });
-      emitStatusChange();
+    try {
+      const res = await runDialecticReflector({
+        ledger: activeLedger,
+        currentFloor: Math.max(0, activeLedger.lastArchivedFloor ?? 0),
+        apiConfig: reflectApiCfg,
+        epochApiConfig: getEffectiveApiConfig('epoch'),
+        decisionRouter,
+        staticBudgetTokens: getStaticCompileOptions(activeLedger).budgetTokens,
+        expectedSessionToken,
+        onlyTouchedPeers,
+        customSystemPrompt: getSettings().customPrompts?.reflector || '',
+        customEpochPrompt: getSettings().customPrompts?.epochCompactor || '',
+      });
+      if (res?.ran && activeLedger.sessionToken === expectedSessionToken) {
+        activeLedger.lastReflectorFloor = activeLedger.lastArchivedFloor;
+        activeLedger.staticPrefixSnapshot = null;
+        await persistLedger(activeLedger, { immediate: true });
+        emitStatusChange();
+      }
+      return res;
+    } catch (err) {
+      recordVisibleError({
+        slot: 'reflector',
+        message: err?.message || String(err),
+      });
+      throw err;
     }
-    return res;
   }
 
   async function testSlotConnection(slot = 'main') {
