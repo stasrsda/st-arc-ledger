@@ -4441,16 +4441,169 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     let dragging = false;
     let moved = false;
+    let justDragged = false;
     let pointerId = null;
     let startX = 0;
     let startY = 0;
     let origLeft = 0;
     let origTop = 0;
 
+    const closeOrbQuickMenu = () => {
+      document.getElementById('arc-orb-quick-menu')?.remove();
+      document.removeEventListener('pointerdown', onOutsideMenuPointer, true);
+      document.removeEventListener('keydown', onMenuEsc);
+    };
+
+    const onOutsideMenuPointer = e => {
+      const menu = document.getElementById('arc-orb-quick-menu');
+      if (!menu) return;
+      if (menu.contains(e.target) || badge.contains(e.target)) return;
+      closeOrbQuickMenu();
+    };
+
+    const onMenuEsc = e => {
+      if (e.key === 'Escape') closeOrbQuickMenu();
+    };
+
+    const openOrbQuickMenu = () => {
+      closeOrbQuickMenu();
+      const status = controller.getRuntimeStatus();
+      const ledger = controller.getActiveLedger();
+      const pendingCount = status.pendingFloors?.length || 0;
+      const floorText = ledger ? `#${ledger.lastArchivedFloor}` : '#-';
+
+      const menu = document.createElement('div');
+      menu.id = 'arc-orb-quick-menu';
+      menu.innerHTML = `
+        <div class="arc-qm-hdr">
+          <span>🦊 狐影笺 · 水位 ${escapeHtml(floorText)}</span>
+          <span class="arc-tag ${pendingCount > 0 ? 'warn' : 'ok'}" style="margin:0;">${pendingCount > 0 ? `待填 ${pendingCount}` : '已同步'}</span>
+        </div>
+        <button type="button" class="arc-qm-btn primary" id="arc-qm-open-ui">
+          <span>📖 打开完整工作台</span>
+          <span style="font-size:11px;opacity:0.85;">6 页签</span>
+        </button>
+        <button type="button" class="arc-qm-btn" id="arc-qm-backfill" ${status.backfillRunning ? 'disabled' : ''}>
+          <span>▶️ 立即补档填表</span>
+          <span class="arc-tag ${pendingCount > 0 ? 'warn' : 'muted'}" style="margin:0;">${pendingCount}</span>
+        </button>
+        <button type="button" class="arc-qm-btn" id="arc-qm-refresh-static">
+          <span>🔄 刷新静态快照</span>
+        </button>
+        <button type="button" class="arc-qm-btn" id="arc-qm-sync-wb">
+          <span>📚 同步动态世界书</span>
+        </button>
+        <button type="button" class="arc-qm-btn" id="arc-qm-reflect">
+          <span>🧠 手动反思 / 压缩</span>
+        </button>
+        <div class="arc-qm-msg" id="arc-qm-msg" style="display:none;"></div>
+      `;
+
+      document.body.appendChild(menu);
+
+      // Position smartly next to the orb without overflowing viewport edges
+      const rect = badge.getBoundingClientRect();
+      const mRect = menu.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      let left = rect.left + rect.width / 2 > vw / 2
+        ? rect.left - mRect.width - 10
+        : rect.right + 10;
+      if (left < 10) left = Math.max(10, Math.min(vw - mRect.width - 10, rect.left));
+      if (left + mRect.width > vw - 10) left = Math.max(10, vw - mRect.width - 10);
+
+      let top = rect.top + rect.height / 2 > vh / 2
+        ? rect.bottom - mRect.height
+        : rect.top;
+      top = Math.max(10, Math.min(vh - mRect.height - 10, top));
+      menu.style.left = `${Math.round(left)}px`;
+      menu.style.top = `${Math.round(top)}px`;
+
+      const setMsg = txt => {
+        const msgEl = menu.querySelector('#arc-qm-msg');
+        if (!msgEl) return;
+        msgEl.style.display = txt ? 'block' : 'none';
+        msgEl.textContent = txt || '';
+      };
+
+      menu.querySelector('#arc-qm-open-ui')?.addEventListener('click', e => {
+        e.preventDefault();
+        e.stopPropagation();
+        closeOrbQuickMenu();
+        setTimeout(() => {
+          void openWorkbenchModal();
+        }, 20);
+      });
+
+      menu.querySelector('#arc-qm-backfill')?.addEventListener('click', async e => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        setMsg('⏳ 正在补档填表...');
+        try {
+          await controller.runBackfill({ batchSize: 20 });
+          const st = controller.getRuntimeStatus();
+          setMsg(`✅ 补档完成（剩余待归档 ${st.pendingFloors?.length || 0} 楼）`);
+        } catch (err) {
+          setMsg(`❌ 补档失败：${err.message}`);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      menu.querySelector('#arc-qm-refresh-static')?.addEventListener('click', async e => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        setMsg('⏳ 正在刷新静态快照...');
+        try {
+          const snap = await controller.refreshStaticPrefix();
+          setMsg(snap ? `✅ 快照已刷新（${snap.tokenEstimate ?? 0} tokens）` : '⚠️ 当前无活跃账本');
+        } catch (err) {
+          setMsg(`❌ 刷新失败：${err.message}`);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      menu.querySelector('#arc-qm-sync-wb')?.addEventListener('click', async e => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        setMsg('⏳ 正在同步动态世界书...');
+        try {
+          const res = await controller.syncDynamicWorldbookNow({ bindToChat: true });
+          setMsg(res?.synced ? `✅ 已同步 ${res.entryCount} 条（1 世界 + ${res.peerEntryCount} 角色）` : `⚠️ ${res?.reason || '未同步'}`);
+        } catch (err) {
+          setMsg(`❌ 同步失败：${err.message}`);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      menu.querySelector('#arc-qm-reflect')?.addEventListener('click', async e => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        setMsg('⏳ 正在反思 / 压缩...');
+        try {
+          const res = await controller.runManualReflector({ onlyTouchedPeers: true });
+          if (res?.error) setMsg(`❌ ${res.error}`);
+          else setMsg(res?.ran ? `✅ 反思完成（更新关系 ${res.updatedRelations || 0} 条）` : 'ℹ️ 暂无新出场角色需反思');
+        } catch (err) {
+          setMsg(`❌ 反思失败：${err.message}`);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      setTimeout(() => {
+        document.addEventListener('pointerdown', onOutsideMenuPointer, true);
+        document.addEventListener('keydown', onMenuEsc);
+      }, 0);
+    };
+
     badge.addEventListener('pointerdown', e => {
       if (e.button !== 0 && e.pointerType === 'mouse') return;
       dragging = true;
       moved = false;
+      justDragged = false;
       pointerId = e.pointerId;
       startX = e.clientX;
       startY = e.clientY;
@@ -4459,14 +4612,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       origTop = rect.top;
       badge.classList.add('dragging');
       badge.setPointerCapture?.(pointerId);
-      e.preventDefault();
     });
 
     badge.addEventListener('pointermove', e => {
       if (!dragging || e.pointerId !== pointerId) return;
       const dx = e.clientX - startX;
       const dy = e.clientY - startY;
-      if (!moved && Math.hypot(dx, dy) > 5) moved = true;
+      if (!moved && Math.hypot(dx, dy) > 6) {
+        moved = true;
+        closeOrbQuickMenu();
+      }
       if (moved) {
         applyPos(origLeft + dx, origTop + dy);
       }
@@ -4483,6 +4638,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
       pointerId = null;
       if (moved) {
+        justDragged = true;
+        setTimeout(() => { justDragged = false; }, 220);
         const rect = badge.getBoundingClientRect();
         const saved = applyPos(rect.left, rect.top);
         try {
@@ -4490,14 +4647,23 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         } catch {
           // ignore
         }
-      } else {
-        void openWorkbenchModal();
       }
     };
 
     badge.addEventListener('pointerup', finishPointer);
     badge.addEventListener('pointercancel', finishPointer);
+    badge.addEventListener('click', e => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (justDragged) return;
+      if (document.getElementById('arc-orb-quick-menu')) {
+        closeOrbQuickMenu();
+      } else {
+        openOrbQuickMenu();
+      }
+    });
     window.addEventListener('resize', () => {
+      closeOrbQuickMenu();
       const rect = badge.getBoundingClientRect();
       applyPos(rect.left, rect.top);
     });
