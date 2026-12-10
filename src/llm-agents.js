@@ -412,7 +412,8 @@ export async function fetchAvailableModels({ baseUrl, apiKey, provider, fetchImp
     .trim()
     .replace(/\/+$/, '')
     .replace(/\/chat\/completions$/i, '')
-    .replace(/\/embeddings$/i, '');
+    .replace(/\/embeddings$/i, '')
+    .replace(/\/decisions$/i, '');
   if (!cleanedBase) {
     throw new Error('未配置 API 地址 (baseUrl)');
   }
