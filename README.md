@@ -10,9 +10,9 @@
 
 1. 在酒馆顶部 **扩展 → 安装扩展（Install extension）** 中直接填入仓库地址：
    ```text
-   https://github.com/stasrsda/st-arc-ledger
+   https://github.com/stasrsda/st-fox-folio
    ```
-   （或将仓库复制到 `SillyTavern/data/default-user/extensions/st-arc-ledger/`）。
+   （或将仓库复制到 `SillyTavern/data/default-user/extensions/st-fox-folio/`）。
 2. 刷新酒馆页面后，可通过以下 **3 个入口** 打开 **6 页签可视化工作台**（悬浮球与魔法棒入口均可在设置中单独开关，至少保留一个）：
    - **玉狐悬浮球**（可拖拽定位，支持隐藏）
    - **输入框旁「魔法棒」菜单 → `狐影笺 · FoxFolio`**
