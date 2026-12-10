@@ -98,6 +98,8 @@ function createDefaultSettingsV2() {
     autoRefreshStaticPrefix: true,
     observerWorldbookInit: false,
     autoSyncDynamicWorldbook: false,
+    showFloatingOrb: true,
+    showWandMenuEntry: true,
     requestTimeoutSec: 600,
     useNativeRegex: true,
     customRegexPatterns: [],
@@ -1940,9 +1942,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     const el = document.getElementById('arc-ledger-topbar-badge');
     if (!el) return;
     const isDragging = el.classList.contains('dragging');
+    const isHidden = controller.getSettings().showFloatingOrb === false;
     el.className = [
       status.sleeping ? 'sleeping' : (status.state === 'busy' ? 'busy' : (status.state === 'error' ? 'error' : '')),
       isDragging ? 'dragging' : '',
+      isHidden ? 'arc-hidden' : '',
     ].filter(Boolean).join(' ');
     const fullLabel = `弧光账本 0.1测试版 · ${status.label || '就绪'}`;
     el.title = `${fullLabel}（单击打开工作台，拖动可移动位置）`;
@@ -2237,6 +2241,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               <label class="arc-switch-pill"><input type="checkbox" id="arc-cfg-observer-wb-init" ${settings.observerWorldbookInit === true ? 'checked' : ''}/> 填表/重填附带出场角色世界书初始化</label>
               <label class="arc-switch-pill"><input type="checkbox" id="arc-cfg-auto-sync-wb" ${settings.autoSyncDynamicWorldbook === true ? 'checked' : ''}/> 自动同步动态世界书副本（角色记忆+世界变化）</label>
               <label class="arc-switch-pill"><input type="checkbox" id="arc-cfg-native-regex" ${settings.useNativeRegex ? 'checked' : ''}/> 优先调用酒馆原生正则清洗</label>
+              <label class="arc-switch-pill"><input type="checkbox" id="arc-cfg-show-orb" ${settings.showFloatingOrb !== false ? 'checked' : ''}/> 显示悬浮玉狐球入口</label>
+              <label class="arc-switch-pill"><input type="checkbox" id="arc-cfg-show-wand" ${settings.showWandMenuEntry !== false ? 'checked' : ''}/> 在魔法棒菜单显示入口</label>
             </div>
             <div class="arc-action-split">
               <div class="arc-action-group">
@@ -3133,6 +3139,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           autoRefreshStaticPrefix: Boolean(backdrop.querySelector('#arc-cfg-auto-refresh-static')?.checked),
           observerWorldbookInit: Boolean(backdrop.querySelector('#arc-cfg-observer-wb-init')?.checked),
           autoSyncDynamicWorldbook: Boolean(backdrop.querySelector('#arc-cfg-auto-sync-wb')?.checked),
+          showFloatingOrb: backdrop.querySelector('#arc-cfg-show-orb') ? Boolean(backdrop.querySelector('#arc-cfg-show-orb').checked) : (controller.getSettings().showFloatingOrb !== false),
+          showWandMenuEntry: backdrop.querySelector('#arc-cfg-show-wand') ? Boolean(backdrop.querySelector('#arc-cfg-show-wand').checked) : (controller.getSettings().showWandMenuEntry !== false),
           reflectorInterval: Math.max(0, Math.min(100, Math.floor(Number(backdrop.querySelector('#arc-cfg-reflector-interval')?.value) || 0))),
           requestTimeoutSec: timeoutSec,
           apiConfig: {
@@ -3236,6 +3244,21 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       backdrop.querySelector('#arc-prompt-details')?.addEventListener('toggle', e => {
         promptPanelOpen = Boolean(e.currentTarget?.open);
       });
+      for (const sel of ['#arc-cfg-show-orb', '#arc-cfg-show-wand']) {
+        backdrop.querySelector(sel)?.addEventListener('change', e => {
+          const orbEl = backdrop.querySelector('#arc-cfg-show-orb');
+          const wandEl = backdrop.querySelector('#arc-cfg-show-wand');
+          if (orbEl && wandEl && !orbEl.checked && !wandEl.checked) {
+            // Enforce at least one quick entry remains enabled (in addition to the permanent Extensions panel entry)
+            e.target.checked = true;
+            alert('悬浮球与魔法棒快捷入口至少保留一个，以免找不到入口（酒馆顶部「扩展」列表中也始终保留入口）。');
+            return;
+          }
+          saveOverviewForm();
+          syncEntryPointVisibility();
+          render();
+        });
+      }
       for (const sel of ['#arc-cfg-enabled', '#arc-cfg-readmode', '#arc-cfg-budget', '#arc-cfg-gate', '#arc-cfg-native-regex', '#arc-cfg-auto-archive', '#arc-cfg-archive-every', '#arc-cfg-skip-latest', '#arc-cfg-auto-refresh-static', '#arc-cfg-observer-wb-init', '#arc-cfg-auto-sync-wb', '#arc-obs-stream', '#arc-cfg-reflector-interval', '#arc-cfg-timeout-sec']) {
         backdrop.querySelector(sel)?.addEventListener('change', async () => {
           saveOverviewForm();
@@ -4220,6 +4243,136 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     });
 
     document.body.appendChild(badge);
+    syncEntryPointVisibility();
+  }
+
+  function syncEntryPointVisibility() {
+    const settings = controller.getSettings();
+    let showOrb = settings.showFloatingOrb !== false;
+    let showWand = settings.showWandMenuEntry !== false;
+    // Hard safety guard: never allow both quick entries to be hidden simultaneously
+    if (!showOrb && !showWand) {
+      showWand = true;
+      controller.updateSettings({ showWandMenuEntry: true });
+    }
+
+    const orb = document.getElementById('arc-ledger-topbar-badge');
+    if (orb) {
+      orb.classList.toggle('arc-hidden', !showOrb);
+    }
+
+    const wandItem = document.getElementById('arc-ledger-wand-item');
+    if (wandItem) {
+      wandItem.style.display = showWand ? '' : 'none';
+    }
+
+    const extOrbChk = document.getElementById('arc-ext-show-orb');
+    if (extOrbChk) extOrbChk.checked = showOrb;
+    const extWandChk = document.getElementById('arc-ext-show-wand');
+    if (extWandChk) extWandChk.checked = showWand;
+  }
+
+  function mountWandMenuEntry(attempt = 0) {
+    if (document.getElementById('arc-ledger-wand-item')) {
+      syncEntryPointVisibility();
+      return;
+    }
+    const menu = document.getElementById('extensionsMenu');
+    if (!menu) {
+      if (attempt < 25) {
+        setTimeout(() => mountWandMenuEntry(attempt + 1), 400);
+      }
+      return;
+    }
+
+    const item = document.createElement('div');
+    item.id = 'arc-ledger-wand-item';
+    item.className = 'list-group-item flex-container flexGap5 interactable';
+    item.tabIndex = 0;
+    item.title = '打开弧光账本 · ArcLedger 0.1测试版工作台';
+    item.innerHTML = `<i class="fa-solid fa-book-open"></i><span>弧光账本 · ArcLedger</span>`;
+    item.addEventListener('click', () => {
+      menu.style.display = 'none';
+      void openWorkbenchModal();
+    });
+    menu.appendChild(item);
+    syncEntryPointVisibility();
+  }
+
+  function mountExtensionSettingsDrawer(attempt = 0) {
+    if (document.getElementById('arc-ledger-ext-drawer')) {
+      syncEntryPointVisibility();
+      return;
+    }
+    const container = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
+    if (!container) {
+      if (attempt < 25) {
+        setTimeout(() => mountExtensionSettingsDrawer(attempt + 1), 400);
+      }
+      return;
+    }
+
+    const wrapper = document.createElement('div');
+    wrapper.id = 'arc-ledger-ext-drawer';
+    wrapper.className = 'extension_container';
+    wrapper.innerHTML = `
+      <div class="inline-drawer">
+        <div class="inline-drawer-toggle inline-drawer-header">
+          <b>📖 弧光账本 · ArcLedger 0.1测试版</b>
+          <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+        </div>
+        <div class="inline-drawer-content" style="padding:8px 4px;">
+          <div id="arc-ext-status-line" style="font-size:12px;opacity:0.85;margin-bottom:8px;">状态：就绪</div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;">
+            <button type="button" class="menu_button menu_button_icon" id="arc-ext-open-btn">
+              <i class="fa-solid fa-book-open"></i>
+              <span>打开弧光账本工作台</span>
+            </button>
+          </div>
+          <label class="checkbox_label" style="margin-bottom:4px;">
+            <input type="checkbox" id="arc-ext-show-orb" checked/>
+            <span>显示悬浮玉狐球</span>
+          </label>
+          <label class="checkbox_label" style="margin-bottom:4px;">
+            <input type="checkbox" id="arc-ext-show-wand" checked/>
+            <span>在魔法棒菜单显示入口</span>
+          </label>
+          <div style="font-size:11px;opacity:0.7;">悬浮球与魔法棒入口至少保留一个；此扩展面板入口始终保留。</div>
+        </div>
+      </div>
+    `;
+
+    container.appendChild(wrapper);
+
+    wrapper.querySelector('#arc-ext-open-btn')?.addEventListener('click', () => {
+      void openWorkbenchModal();
+    });
+
+    const handleDrawerToggle = (changedKey, e) => {
+      const orbChk = wrapper.querySelector('#arc-ext-show-orb');
+      const wandChk = wrapper.querySelector('#arc-ext-show-wand');
+      if (orbChk && wandChk && !orbChk.checked && !wandChk.checked) {
+        e.target.checked = true;
+        alert('悬浮球与魔法棒快捷入口至少保留一个（此扩展面板入口始终保留）。');
+        return;
+      }
+      controller.updateSettings({
+        showFloatingOrb: Boolean(orbChk?.checked),
+        showWandMenuEntry: Boolean(wandChk?.checked),
+      });
+      syncEntryPointVisibility();
+    };
+    wrapper.querySelector('#arc-ext-show-orb')?.addEventListener('change', e => handleDrawerToggle('showFloatingOrb', e));
+    wrapper.querySelector('#arc-ext-show-wand')?.addEventListener('change', e => handleDrawerToggle('showWandMenuEntry', e));
+
+    controller.subscribeStatus(st => {
+      const line = document.getElementById('arc-ext-status-line');
+      if (line) {
+        line.textContent = `状态：${st.label || '就绪'}${st.pendingFloors?.length ? ` · 待归档 ${st.pendingFloors.length} 楼` : ''}`;
+      }
+    });
+
+    syncEntryPointVisibility();
   }
 
   function bindHostEvents() {
@@ -4253,6 +4406,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
   const bootstrapBrowser = () => {
     mountTopbarBadge();
+    mountWandMenuEntry();
+    mountExtensionSettingsDrawer();
     bindHostEvents();
     void controller.onChatChanged();
   };

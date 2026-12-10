@@ -57,6 +57,9 @@
   transform: scale(1.09);
   transition: none;
 }
+#arc-ledger-topbar-badge.arc-hidden {
+  display: none !important;
+}
 #arc-ledger-topbar-badge .arc-orb-label {
   display: none;
 }
